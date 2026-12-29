@@ -16,6 +16,9 @@ import (
 // older than keep before current.
 func compactJobs(dir, current string, keep int) error {
 	parts := strings.SplitN(current, "-", 2)
+	if len(parts) != 2 {
+		return fmt.Errorf("bad month %q", current)
+	}
 	year, err1 := strconv.Atoi(parts[0])
 	month, err2 := strconv.Atoi(parts[1])
 	if err1 != nil || err2 != nil {
@@ -104,6 +107,7 @@ func gzipMonth(path string) error {
 		return err
 	}
 	if err := os.Rename(partial, target); err != nil {
+		os.Remove(partial)
 		return err
 	}
 	return os.Remove(path)

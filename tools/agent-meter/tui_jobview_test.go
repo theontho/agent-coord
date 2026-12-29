@@ -58,7 +58,7 @@ func TestLoadRecentJobsForTUI_CoordBedsideMergeSortAndLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got := LoadRecentJobsForTUI(86400, 50, bedDir, now)
+	got, _ := LoadRecentJobsForTUIWithTotals(86400, 50, bedDir, now)
 	if len(got) != 4 {
 		t.Fatalf("expected 4 deduplicated jobs, got %d: %+v", len(got), got)
 	}
@@ -106,13 +106,13 @@ func TestLoadRecentJobsForTUI_CoordBedsideMergeSortAndLimit(t *testing.T) {
 	}
 
 	// Verify limit capping.
-	capped := LoadRecentJobsForTUI(86400, 2, bedDir, now)
+	capped, _ := LoadRecentJobsForTUIWithTotals(86400, 2, bedDir, now)
 	if len(capped) != 2 || capped[0].ID != "L13" || capped[1].ID != "L12" {
 		t.Fatalf("limit cap failed: %+v", capped)
 	}
 
 	// Missing bedside directory is ignored silently.
-	noBedside := LoadRecentJobsForTUI(86400, 10, filepath.Join(t.TempDir(), "does-not-exist"), now)
+	noBedside, _ := LoadRecentJobsForTUIWithTotals(86400, 10, filepath.Join(t.TempDir(), "does-not-exist"), now)
 	if len(noBedside) != 3 {
 		t.Fatalf("missing bedside dir should still return 3 coord jobs, got %d", len(noBedside))
 	}
@@ -215,7 +215,7 @@ func TestJobViewFetchTimeSeries(t *testing.T) {
 	}
 
 	job := TuiJobSummary{ID: "L10", StartTS: 1000, EndTS: 2000, WallSec: 1000}
-	ser := FetchJobTimeSeries(context.Background(), job, 100, 12.0, 64*GiB)
+	ser := FetchJobTimeSeries(context.Background(), job, 100, 12.0)
 
 	if !ser.Loaded || ser.Err != "" {
 		t.Fatalf("unexpected series status: loaded=%v err=%q", ser.Loaded, ser.Err)
@@ -245,7 +245,7 @@ func TestJobViewFetchTimeSeries(t *testing.T) {
 	}
 
 	// When hostCores <= 0, CPU remains in %.
-	serPct := FetchJobTimeSeries(context.Background(), job, 100, 0, 0)
+	serPct := FetchJobTimeSeries(context.Background(), job, 100, 0)
 	if !serPct.CPUIsPct || !near(serPct.CPUMax, 50.0) {
 		t.Fatalf("CPU pct mode mismatch: isPct=%v max=%.1f", serPct.CPUIsPct, serPct.CPUMax)
 	}
@@ -254,7 +254,7 @@ func TestJobViewFetchTimeSeries(t *testing.T) {
 	jobViewHistoryQueryFn = func(ctx context.Context, socketPath string, start, end int64, step uint32, metrics []string) (*BedsideHistory, error) {
 		return nil, errors.New("connect: no such file or directory")
 	}
-	serErr := FetchJobTimeSeries(context.Background(), job, 80, 12.0, 64*GiB)
+	serErr := FetchJobTimeSeries(context.Background(), job, 80, 12.0)
 	if !serErr.Loaded || !strings.Contains(serErr.Err, "no such file") {
 		t.Fatalf("expected loaded error series, got %+v", serErr)
 	}
@@ -270,7 +270,7 @@ func TestJobViewFetchTimeSeries(t *testing.T) {
 			},
 		}, nil
 	}
-	serWallGPU := FetchJobTimeSeries(context.Background(), job, 80, 12.0, 64*GiB)
+	serWallGPU := FetchJobTimeSeries(context.Background(), job, 80, 12.0)
 	if serWallGPU.PowerMetric != "p.wall" || !near(serWallGPU.PowerMaxW, 92.0) {
 		t.Fatalf("expected p.wall priority, got metric=%q max=%.1f", serWallGPU.PowerMetric, serWallGPU.PowerMaxW)
 	}
@@ -287,7 +287,7 @@ func TestJobViewFetchTimeSeries(t *testing.T) {
 			},
 		}, nil
 	}
-	serGPUPwr := FetchJobTimeSeries(context.Background(), job, 80, 12.0, 64*GiB)
+	serGPUPwr := FetchJobTimeSeries(context.Background(), job, 80, 12.0)
 	if serGPUPwr.PowerMetric != "g0.pw" || !near(serGPUPwr.PowerMaxW, 210.5) {
 		t.Fatalf("expected g0.pw fallback, got metric=%q max=%.1f", serGPUPwr.PowerMetric, serGPUPwr.PowerMaxW)
 	}

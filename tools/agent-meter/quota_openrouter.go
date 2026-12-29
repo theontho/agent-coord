@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"os"
@@ -41,23 +40,13 @@ const (
 var (
 	openRouterKeyEndpoint = openRouterKeyUsageEndpoint
 	openRouterCreditsURL  = openRouterCreditsEndpoint
-	quotaOpenRouterHTTPDo = defaultOpenRouterHTTPDo
+	quotaOpenRouterHTTPDo = authHTTPDo256K
 )
 
 type openRouterCredential struct {
 	Token   string
 	Origin  string
 	Account string
-}
-
-func defaultOpenRouterHTTPDo(req *http.Request) (int, []byte, error) {
-	resp, err := authHTTPClient.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-	return resp.StatusCode, body, err
 }
 
 // openRouterAccountIdentity keeps a human key label, but replaces OpenRouter's
@@ -124,23 +113,7 @@ func openRouterCredentialFromJSON(raw []byte) (openRouterCredential, bool) {
 }
 
 func readOpenRouterAuthEntry(path string) (openRouterCredential, bool) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return openRouterCredential{}, false
-	}
-	var entries map[string]json.RawMessage
-	if json.Unmarshal(data, &entries) != nil {
-		return openRouterCredential{}, false
-	}
-	raw, ok := entries["openrouter"]
-	if !ok {
-		for k, v := range entries {
-			if strings.EqualFold(strings.TrimRight(k, "/"), "openrouter") {
-				raw, ok = v, true
-				break
-			}
-		}
-	}
+	raw, ok := readOpenCodeAuthJSONEntry(path, "openrouter", true)
 	if !ok {
 		return openRouterCredential{}, false
 	}
@@ -153,142 +126,95 @@ func readOpenRouterAuthEntry(path string) (openRouterCredential, bool) {
 }
 
 func readOpenRouterDBCredential(dbPath string) (openRouterCredential, bool) {
-	sql := "SELECT value FROM credential WHERE integration_id = 'openrouter' " +
-		"AND COALESCE(active, 1) != 0 ORDER BY COALESCE(active, 1) DESC, time_updated DESC LIMIT 1;"
-	raw, err := runCursorSQLite(dbPath, sql)
-	if err != nil {
-		return openRouterCredential{}, false
-	}
-	for _, row := range splitSQLiteASCII(raw) {
-		if len(row) < 1 {
-			continue
+	var out openRouterCredential
+	var matched bool
+	if queryOpenCodeCredentialDB(dbPath, "openrouter", func(val []byte) bool {
+		if cred, ok := openRouterCredentialFromJSON(val); ok {
+			cred.Origin = dbPath
+			out, matched = cred, true
+			return true
 		}
-		value := strings.TrimSpace(row[0])
-		if value == "" {
-			continue
-		}
-		cred, ok := openRouterCredentialFromJSON([]byte(value))
-		if !ok {
-			continue
-		}
-		cred.Origin = dbPath
-		return cred, true
+		return false
+	}) && matched {
+		return out, true
 	}
 	return openRouterCredential{}, false
+}
+
+func dedupeCleanPaths(paths []string) []string {
+	out := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		p = filepath.Clean(p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func openRouterDataDirs(cfg *QuotaAccountConfig) []string {
 	if cfg != nil {
 		if s := strings.TrimSpace(cfg.ConfigDir); s != "" {
 			base := expandUser(s)
-			var out []string
-			seen := map[string]bool{}
-			add := func(p string) {
-				p = filepath.Clean(p)
-				if !seen[p] {
-					seen[p] = true
-					out = append(out, p)
-				}
-			}
 			// An explicit config_dir may point at a Pi agent directory, an
 			// OpenCode data directory, or a home directory containing either.
-			add(base)
-			add(filepath.Join(base, "opencode"))
-			add(filepath.Join(base, ".local", "share", "opencode"))
-			add(filepath.Join(base, ".pi", "agent"))
-			add(filepath.Join(base, ".omp", "agent"))
-			return out
+			return dedupeCleanPaths([]string{
+				base,
+				filepath.Join(base, "opencode"),
+				filepath.Join(base, ".local", "share", "opencode"),
+				filepath.Join(base, ".pi", "agent"),
+				filepath.Join(base, ".omp", "agent"),
+			})
 		}
 	}
-	var out []string
-	seen := map[string]bool{}
-	add := func(p string) {
-		p = filepath.Clean(p)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
+	cands := []string{
+		filepath.Join(homeDir(), ".pi", "agent"),
+		filepath.Join(homeDir(), ".omp", "agent"),
 	}
-	add(filepath.Join(homeDir(), ".pi", "agent"))
-	add(filepath.Join(homeDir(), ".omp", "agent"))
 	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		add(filepath.Join(expandUser(xdg), "opencode"))
+		cands = append(cands, filepath.Join(expandUser(xdg), "opencode"))
 	}
-	add(filepath.Join(homeDir(), ".local", "share", "opencode"))
-	return out
+	cands = append(cands, filepath.Join(homeDir(), ".local", "share", "opencode"))
+	return dedupeCleanPaths(cands)
 }
 
 func openRouterDBCredentialPaths(cfg *QuotaAccountConfig) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(p string) {
-		p = filepath.Clean(p)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
+	var cands []string
 	for _, dir := range openRouterDataDirs(cfg) {
-		add(filepath.Join(dir, "opencode.db"))
+		cands = append(cands, filepath.Join(dir, "opencode.db"))
 		matches, _ := filepath.Glob(filepath.Join(dir, "opencode-*.db"))
 		sort.Strings(matches)
-		for _, p := range matches {
-			add(p)
-		}
+		cands = append(cands, matches...)
 	}
-	return out
+	return dedupeCleanPaths(cands)
 }
 
 func openRouterAuthFiles(cfg *QuotaAccountConfig) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(p string) {
-		p = filepath.Clean(p)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
+	dirs := openRouterDataDirs(cfg)
+	cands := make([]string, 0, len(dirs)+1)
+	for _, dir := range dirs {
+		cands = append(cands, filepath.Join(dir, "auth.json"))
 	}
-	if cfg != nil && strings.TrimSpace(cfg.ConfigDir) != "" {
-		base := expandUser(strings.TrimSpace(cfg.ConfigDir))
-		add(filepath.Join(base, "auth.json"))
-		add(filepath.Join(base, "opencode", "auth.json"))
-		add(filepath.Join(base, ".local", "share", "opencode", "auth.json"))
-		add(filepath.Join(base, ".pi", "agent", "auth.json"))
-		add(filepath.Join(base, ".omp", "agent", "auth.json"))
-		return out
+	if cfg == nil || strings.TrimSpace(cfg.ConfigDir) == "" {
+		cands = append(cands, filepath.Join(homeDir(), ".config", "opencode", "auth.json"))
 	}
-	add(filepath.Join(homeDir(), ".pi", "agent", "auth.json"))
-	add(filepath.Join(homeDir(), ".omp", "agent", "auth.json"))
-	if xdg := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdg != "" {
-		add(filepath.Join(expandUser(xdg), "opencode", "auth.json"))
-	}
-	add(filepath.Join(homeDir(), ".local", "share", "opencode", "auth.json"))
-	add(filepath.Join(homeDir(), ".config", "opencode", "auth.json"))
-	return out
+	return dedupeCleanPaths(cands)
 }
 
 func openRouterDSHEnvFiles(cfg *QuotaAccountConfig) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(p string) {
-		p = filepath.Clean(p)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
+	var cands []string
 	if cfg != nil && strings.TrimSpace(cfg.ConfigDir) != "" {
 		base := expandUser(strings.TrimSpace(cfg.ConfigDir))
-		add(filepath.Join(base, ".env"))
-		add(filepath.Join(base, ".dsh", ".env"))
-		return out
+		cands = append(cands, filepath.Join(base, ".env"), filepath.Join(base, ".dsh", ".env"))
+		return dedupeCleanPaths(cands)
 	}
 	if v := strings.TrimSpace(os.Getenv("DSH_HOME")); v != "" {
-		add(filepath.Join(expandUser(v), ".env"))
+		cands = append(cands, filepath.Join(expandUser(v), ".env"))
 	}
-	add(filepath.Join(homeDir(), ".dsh", ".env"))
-	return out
+	cands = append(cands, filepath.Join(homeDir(), ".dsh", ".env"))
+	return dedupeCleanPaths(cands)
 }
 
 func readOpenRouterEnvFile(path string) (openRouterCredential, bool) {
@@ -697,12 +623,19 @@ func fetchOpenRouterCredential(cred openRouterCredential, name string, now int64
 		}
 	}
 	if q.Error == "" && !keyOK && creditsOK {
-		q.Note = firstNonEmptyTrimmed("key usage unavailable (HTTP "+fmt.Sprintf("%d", keyReply.code)+")", q.Note)
+		keyErrNote := "key usage unavailable"
+		if keyReply.err != nil {
+			keyErrNote = fmt.Sprintf("key usage unavailable (%v)", keyReply.err)
+		} else if keyReply.code > 0 {
+			keyErrNote = fmt.Sprintf("key usage unavailable (HTTP %d)", keyReply.code)
+		}
+		q.Note = firstNonEmptyTrimmed(keyErrNote, q.Note)
 	}
-	q.Account = openRouterAccountIdentity(q.Account, cred.Token)
-	if q.Account == "" {
+	acctTrim := strings.TrimSpace(q.Account)
+	if (acctTrim == "" || strings.HasPrefix(strings.ToLower(acctTrim), "sk-or-")) && cred.Account != "" {
 		q.Account = cred.Account
 	}
+	q.Account = openRouterAccountIdentity(q.Account, cred.Token)
 	classifyQuota(&q)
 	return q, false
 }

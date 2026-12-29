@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestParseDiskSlotSpec(t *testing.T) {
@@ -403,4 +405,55 @@ func TestRunDiskSlotExportsEnvAndRecordsDiskQuota(t *testing.T) {
 	}
 	assertEq(t, diskSlotQuotaHit(slotDir, 100*1024), true)
 	assertEq(t, diskSlotQuotaHit(slotDir, 10*MiB), false)
+}
+
+func TestCleanDiskSlotsDoesNotDropConcurrentClean(t *testing.T) {
+	f := newFixture(t)
+	f.c.prevAt.Store(time.Now().UnixNano())
+	f.c.resizeAsync = true
+	f.c.State.DiskPool = &DiskPoolState{
+		Path: filepath.Join(f.dir, "pool"),
+		FS:   "xfs",
+		Slots: []*DiskSlot{
+			{Name: "slot1", Path: filepath.Join(f.dir, "pool", "slot1"), Size: 10 * GiB, State: "cleaning"},
+			{Name: "slot2", Path: filepath.Join(f.dir, "pool", "slot2"), Size: 10 * GiB, State: "free"},
+		},
+	}
+	for _, s := range f.c.State.DiskPool.Slots {
+		if err := os.MkdirAll(s.Path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	firstDone := make(chan struct{})
+	var calls atomic.Int32
+	f.c.emptySlot = func(path string) error {
+		if calls.Add(1) == 1 {
+			// Simulate a concurrent Handle marking slot2 for cleaning right as slot1 finishes.
+			f.c.mu.Lock()
+			f.c.State.DiskPool.Slots[1].State = "cleaning"
+			f.c.slotsToClean.Store(true)
+			f.c.mu.Unlock()
+			f.c.cleanDiskSlots()
+			close(firstDone)
+		}
+		return nil
+	}
+
+	f.c.slotsToClean.Store(true)
+	f.c.cleanDiskSlots()
+	<-firstDone
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.c.mu.Lock()
+		s1 := f.c.State.DiskPool.Slots[0].State
+		s2 := f.c.State.DiskPool.Slots[1].State
+		f.c.mu.Unlock()
+		if s1 == "free" && s2 == "free" {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("slots stayed stuck in cleaning: %+v %+v", f.c.State.DiskPool.Slots[0], f.c.State.DiskPool.Slots[1])
 }

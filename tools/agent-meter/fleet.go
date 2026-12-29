@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -106,7 +108,6 @@ type fleetConfigHostsCacheEntry struct {
 	valid        bool
 	modTimeNano  int64
 	size         int64
-	hosts        []string
 	specs        []FleetHostSpec
 	includeLocal bool
 	shareQuotas  *bool
@@ -544,10 +545,6 @@ func readFleetConfigFull(path string) ([]FleetHostSpec, bool, *bool, string) {
 	}
 
 	specs := mergeFleetHostSpecs(baseTargets, metaSpecs, false)
-	hosts := make([]string, 0, len(specs))
-	for _, s := range specs {
-		hosts = append(hosts, s.Target)
-	}
 
 	fleetConfigHostsMu.Lock()
 	fleetConfigHostsCache = fleetConfigHostsCacheEntry{
@@ -555,7 +552,6 @@ func readFleetConfigFull(path string) ([]FleetHostSpec, bool, *bool, string) {
 		valid:        true,
 		modTimeNano:  modNano,
 		size:         size,
-		hosts:        hosts,
 		specs:        cloneFleetHostSpecs(specs),
 		includeLocal: includeLocal,
 		shareQuotas:  shareQuotas,
@@ -670,8 +666,60 @@ func normalizeFleetBy(by string) string {
 	}
 }
 
+func psNeedsBase64(s string) bool {
+	if !utf8.ValidString(s) {
+		return true
+	}
+	for _, r := range s {
+		if r < 0x20 || r > 0x7e {
+			return true
+		}
+	}
+	return false
+}
+
+// psQuote formats s as a PowerShell expression evaluating to the exact string.
+// Printable ASCII uses single quotes with ” escaping; any control character or
+// non-ASCII rune (including Unicode curly single quotes \u2018-\u201B) uses
+// Base64 UTF-8 decoding so PowerShell's tokenizer and SSH codepage handling
+// cannot break out of or alter the string.
 func psQuote(s string) string {
+	if psNeedsBase64(s) {
+		safe := strings.ToValidUTF8(s, "\ufffd")
+		b64 := base64.StdEncoding.EncodeToString([]byte(safe))
+		return "([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('" + b64 + "')))"
+	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+func encodePowerShellCommand(script string) string {
+	units := utf16.Encode([]rune(script))
+	b := make([]byte, 0, 2*len(units))
+	for _, u := range units {
+		b = append(b, byte(u), byte(u>>8))
+	}
+	return "powershell -NoProfile -NonInteractive -EncodedCommand " + base64.StdEncoding.EncodeToString(b)
+}
+
+// psRunCommandScript builds a PowerShell snippet that resolves the first
+// available application in candidates and invokes it via ProcessStartInfo with
+// Win32 CommandLineToArgvW argument quoting. Unlike `& exe @a`, this preserves
+// empty arguments ("") and literal double quotes (") on Windows PowerShell 5.1.
+func psRunCommandScript(candidates, args []string, notFoundErr string) string {
+	quotedNames := make([]string, len(candidates))
+	for i, c := range candidates {
+		quotedNames[i] = psQuote(c)
+	}
+	quotedArgs := make([]string, len(args))
+	for i, a := range args {
+		quotedArgs[i] = psQuote(a)
+	}
+	return fmt.Sprintf(
+		`$env:Path = "$HOME\.local\bin;$env:Path"; $a = @(%s); function _ac_q([string]$s) { if ($s -eq '') { return '""' }; if ($s -notmatch '[\s"]') { return $s }; '"' + ($s -replace '(\\*)"', '$1$1\"' -replace '(\\+)\z', '$1$1') + '"' }; $c = $null; foreach ($n in @(%s)) { $c = Get-Command $n -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { break } }; if (-not $c) { Write-Error %s; exit 127 }; $p = New-Object System.Diagnostics.ProcessStartInfo; $p.FileName = $c.Source; $p.Arguments = (@($a) | ForEach-Object { _ac_q ([string]$_) }) -join ' '; $p.UseShellExecute = $false; $proc = [System.Diagnostics.Process]::Start($p); $proc.WaitForExit(); exit $proc.ExitCode`,
+		strings.Join(quotedArgs, ", "),
+		strings.Join(quotedNames, ", "),
+		psQuote(notFoundErr),
+	)
 }
 
 func isPowerShellFleetPeer(host string) bool {
@@ -729,16 +777,34 @@ func isPOSIXSyntaxErrorOnPS(err error) bool {
 
 func buildFleetRemotePowerShellScript(sinceSec float64, by, agentFilter string, localScan bool) string {
 	q := newFleetQuery(sinceSec, by, agentFilter, localScan)
-	args := []string{psQuote("fleet-export")}
+	args := []string{"fleet-export"}
 	if localScan {
-		args = append(args, psQuote("--local"))
+		args = append(args, "--local")
 	}
 	if q.agent != "" {
-		args = append(args, psQuote("--agent"), psQuote(q.agent))
+		args = append(args, "--agent", q.agent)
 	}
-	args = append(args, psQuote("--since"), psQuote(q.since), psQuote("--by"), psQuote(q.by))
-	return fmt.Sprintf(`$env:Path = "$HOME\.local\bin;$env:Path"; $a = @(%s); if (Get-Command agent-top -ErrorAction SilentlyContinue) { & agent-top @a } elseif (Get-Command agent-coord -ErrorAction SilentlyContinue) { & agent-coord @a } else { Write-Error 'agent-top/agent-coord not found'; exit 127 }`,
-		strings.Join(args, ", "))
+	args = append(args, "--since", q.since, "--by", q.by)
+	return psRunCommandScript([]string{"agent-top", "agent-coord"}, args, "agent-top/agent-coord not found")
+}
+
+func runFleetPeerScript(ctx context.Context, host, posixScript, psScript string) ([]byte, error) {
+	usePS := isPowerShellFleetPeer(host)
+	script := posixScript
+	if usePS {
+		script = psScript
+	}
+	raw, err := fleetSSHRunFn(ctx, host, script)
+	if err != nil && len(bytes.TrimSpace(raw)) == 0 && ctx.Err() == nil {
+		if !usePS && isPowerShellSyntaxError(err) {
+			setPowerShellFleetPeer(host, true)
+			raw, err = fleetSSHRunFn(ctx, host, psScript)
+		} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
+			setPowerShellFleetPeer(host, false)
+			raw, err = fleetSSHRunFn(ctx, host, posixScript)
+		}
+	}
+	return raw, err
 }
 
 // buildFleetRemoteScript is the one command a refresh runs on a peer. Peers
@@ -1243,7 +1309,7 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 
 	var localSt map[string]any
 	var localStErr error
-	if st, err := callFn(map[string]any{"op": "status"}, "", 0, false); err == nil && st != nil && st["error"] == nil {
+	if st, err := callFn(map[string]any{"op": "status"}, "", 0); err == nil && st != nil && st["error"] == nil {
 		localSt = st
 		populateSummaryFromStatus(&res.summary, st)
 		res.leases, res.queue, res.locks = extractHostStatusItems(st, hostLabel)
@@ -1378,25 +1444,12 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	if sinceSec <= 0 {
 		sinceSec = 7 * 86400
 	}
-	usePS := isPowerShellFleetPeer(host)
-	var script string
-	if usePS {
-		script = buildFleetRemotePowerShellScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
-	} else {
-		script = buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
-	}
-	raw, err := fleetSSHRunFn(hostCtx, host, script)
-	if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
-		if !usePS && isPowerShellSyntaxError(err) {
-			setPowerShellFleetPeer(host, true)
-			psScript := buildFleetRemotePowerShellScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
-			raw, err = fleetSSHRunFn(hostCtx, host, psScript)
-		} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
-			setPowerShellFleetPeer(host, false)
-			posixScript := buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan)
-			raw, err = fleetSSHRunFn(hostCtx, host, posixScript)
-		}
-	}
+	raw, err := runFleetPeerScript(
+		hostCtx,
+		host,
+		buildFleetRemoteScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan),
+		buildFleetRemotePowerShellScript(sinceSec, opts.By, opts.AgentFilter, opts.LocalScan),
+	)
 	latency := time.Since(start).Milliseconds()
 
 	res := fleetHostResult{
@@ -2812,6 +2865,28 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 		acc.agentsMerged = true
 	}
 
+	addPRPowerCost := func(acc *prMergeAcc, cost float64, cur string) {
+		if cost <= 0 {
+			return
+		}
+		pCur := firstNonEmpty(strings.TrimSpace(cur), "$")
+		if acc.mixedCur {
+			return
+		}
+		dst := &acc.pr
+		if dst.CoordPowerCost == 0 && dst.CoordCurrency == "" {
+			dst.CoordPowerCost = cost
+			dst.CoordCurrency = pCur
+		} else if dst.CoordCurrency == pCur {
+			dst.CoordPowerCost += cost
+		} else {
+			// Mixed currencies across fleet hosts: never sum incompatible currencies.
+			acc.mixedCur = true
+			dst.CoordPowerCost = 0
+			dst.CoordCurrency = ""
+		}
+	}
+
 	for rIdx := range reports {
 		rep := &reports[rIdx]
 		if fa == "" {
@@ -2861,6 +2936,9 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			acc := prMap[p.Key]
 			if acc == nil {
 				cp := *p
+				if cp.CoordPowerCost > 0 {
+					cp.CoordCurrency = firstNonEmpty(strings.TrimSpace(cp.CoordCurrency), "$")
+				}
 				cp.Usage = cloneTokenUsage(p.Usage)
 				cp.Agents = append([]string(nil), p.Agents...)
 				cp.LinkedSessions = append([]string(nil), p.LinkedSessions...)
@@ -2884,22 +2962,7 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 			if p.CoordEnergyWh > 0 {
 				dst.CoordEnergyWh += p.CoordEnergyWh
 			}
-			if p.CoordPowerCost > 0 {
-				pCur := firstNonEmpty(strings.TrimSpace(p.CoordCurrency), "$")
-				if !acc.mixedCur {
-					if dst.CoordPowerCost == 0 && dst.CoordCurrency == "" {
-						dst.CoordPowerCost = p.CoordPowerCost
-						dst.CoordCurrency = pCur
-					} else if dst.CoordCurrency == pCur {
-						dst.CoordPowerCost += p.CoordPowerCost
-					} else {
-						// Mixed currencies across fleet hosts: never sum incompatible currencies.
-						acc.mixedCur = true
-						dst.CoordPowerCost = 0
-						dst.CoordCurrency = ""
-					}
-				}
-			}
+			addPRPowerCost(acc, p.CoordPowerCost, p.CoordCurrency)
 			if acc.sessSeen == nil {
 				acc.sessSeen = make(map[string]struct{}, len(dst.LinkedSessions)+len(p.LinkedSessions))
 				dedup := dst.LinkedSessions[:0]
@@ -2967,21 +3030,7 @@ func mergeFleetLinkedReports(reports []LinkedUsageReport, sinceSec float64, agen
 				if s.CoordEnergyWh > 0 {
 					dst.CoordEnergyWh += s.CoordEnergyWh
 				}
-				if s.CoordPowerCost > 0 {
-					sCur := firstNonEmpty(strings.TrimSpace(s.CoordCurrency), "$")
-					if !acc.mixedCur {
-						if dst.CoordPowerCost == 0 && dst.CoordCurrency == "" {
-							dst.CoordPowerCost = s.CoordPowerCost
-							dst.CoordCurrency = sCur
-						} else if dst.CoordCurrency == sCur {
-							dst.CoordPowerCost += s.CoordPowerCost
-						} else {
-							acc.mixedCur = true
-							dst.CoordPowerCost = 0
-							dst.CoordCurrency = ""
-						}
-					}
-				}
+				addPRPowerCost(acc, s.CoordPowerCost, s.CoordCurrency)
 				if _, exists := acc.sessSeen[sid]; !exists {
 					acc.sessSeen[sid] = struct{}{}
 					dst.LinkedSessions = append(dst.LinkedSessions, sid)
@@ -3137,21 +3186,7 @@ const fleetQuotaHostHeadStartGrace = 150 * time.Millisecond
 func pullOnePeerQuota(parentCtx context.Context, host string, timeout time.Duration, earlyCancelled *atomic.Bool) (fleetHostQuotas, bool) {
 	hostCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
-	usePS := isPowerShellFleetPeer(host)
-	script := fleetPeerQuotaScript
-	if usePS {
-		script = fleetPeerQuotaPowerShellScript
-	}
-	raw, err := fleetSSHRunFn(hostCtx, host, script)
-	if err != nil && len(bytes.TrimSpace(raw)) == 0 && hostCtx.Err() == nil {
-		if !usePS && isPowerShellSyntaxError(err) {
-			setPowerShellFleetPeer(host, true)
-			raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaPowerShellScript)
-		} else if usePS && isPOSIXSyntaxErrorOnPS(err) {
-			setPowerShellFleetPeer(host, false)
-			raw, err = fleetSSHRunFn(hostCtx, host, fleetPeerQuotaScript)
-		}
-	}
+	raw, err := runFleetPeerScript(hostCtx, host, fleetPeerQuotaScript, fleetPeerQuotaPowerShellScript)
 	if err != nil && len(bytes.TrimSpace(raw)) == 0 {
 		// Record offline failure only for genuine errors or per-host timeouts,
 		// NOT when cancelled early because all targets were already satisfied.
@@ -4269,18 +4304,6 @@ func (c *FleetCache) lookupRollupEntryLocked(host string) (fleetRollupEntry, boo
 }
 
 // TTL returns the configured cache lifetime.
-func (c *FleetCache) TTL() time.Duration {
-	return c.ttl
-}
-
-// RollupTTL returns the configured per-host rollup cache lifetime.
-func (c *FleetCache) RollupTTL() time.Duration {
-	if c == nil || c.rollupTTL <= 0 {
-		return DefaultFleetRollupTTL
-	}
-	return c.rollupTTL
-}
-
 func fleetSpecsKeySignature(specs []FleetHostSpec) string {
 	parts := make([]string, len(specs))
 	for i, s := range specs {
@@ -4500,10 +4523,12 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 	reqWin := int64(math.Round(sinceSec))
 	var filteredLinked LinkedUsageReport
 	var reslicedJobs []TuiJobSummary
+	var reslicedJobsPower *TuiPowerTotals
 	switch {
 	case baseWin == reqWin || baseWin <= 0:
 		filteredLinked = mergeFleetLinkedReports([]LinkedUsageReport{baseLinked}, sinceSec, opts.AgentFilter, maxFleetLinkedSessions)
 		reslicedJobs = append([]TuiJobSummary(nil), base.RecentJobs...)
+		reslicedJobsPower = cloneTuiPowerTotals(base.JobsPower)
 	case reqWin < baseWin:
 		// Narrowing window: filter cached sessions and jobs to [now-sinceSec, now]
 		// so out-of-window entries never leak.
@@ -4549,6 +4574,7 @@ func resliceFleetSnapshotFromRollups(base FleetSnapshot, hostRollups map[string]
 		Queue:         append([]map[string]any(nil), base.Queue...),
 		Locks:         append([]map[string]any(nil), base.Locks...),
 		RecentJobs:    reslicedJobs,
+		JobsPower:     reslicedJobsPower,
 		InboxMessages: append([]TuiInboxMessage(nil), base.InboxMessages...),
 		Alerts:        append([]TuiAlertItem(nil), base.Alerts...),
 		InboxErr:      base.InboxErr,
@@ -5090,7 +5116,7 @@ func (c *FleetCache) Invalidate() {
 //
 // Unexpectedly offline hosts appear as "<host> — off". Multi-boot standby
 // siblings and manually disconnected hosts fold cleanly into a trailing compact
-// note (e.g. "· 1 standby, 1 disc") so they never clutter active hosts. When
+// note (e.g. "(1 standby, 1 disc)") so they never clutter active hosts. When
 // maxW > 0, the output is fitted within maxW runes, collapsing trailing hosts
 // into "│ +N" when needed.
 func FormatFleetHostStrip(snap FleetSnapshot, maxW int) string {

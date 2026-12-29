@@ -184,13 +184,6 @@ func ResampleSeries(samples []float64, targetLen int) []float64 {
 		}
 		return out
 	}
-	if targetLen == 1 {
-		v := samples[0]
-		if !math.IsNaN(v) {
-			out[0] = v
-		}
-		return out
-	}
 	scale := float64(n-1) / float64(targetLen-1)
 	for i := 0; i < targetLen; i++ {
 		pos := float64(i) * scale

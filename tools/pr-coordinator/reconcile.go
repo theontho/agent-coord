@@ -21,8 +21,8 @@ const reconcileConcurrency = 8
 func init() { registerCommand("reconcile", reconcileMain) }
 
 // certProcess returns pid if it is a live pr-coord cert/cert-pr process
-// for this project (or, with legacy, a cert.sh), or 0.
-func certProcess(pid int, legacy bool) int {
+// for this project, or 0.
+func certProcess(pid int) int {
 	if pid < 2 {
 		return 0
 	}
@@ -33,9 +33,6 @@ func certProcess(pid int, legacy bool) int {
 	if strings.Contains(out, "pr-coord") &&
 		(strings.Contains(out, " cert ") || strings.Contains(out, " cert-pr ")) &&
 		(strings.Contains(out, P.ConfigFile) || strings.Contains(out, "--project "+P.Name+" ")) {
-		return pid
-	}
-	if legacy && strings.Contains(out, "cert.sh ") {
 		return pid
 	}
 	return 0
@@ -103,7 +100,7 @@ func reconcile(ctx context.Context) error {
 			go func() {
 				defer wg.Done()
 				for i := range ch {
-					alive[i] = certProcess(uniquePIDs[i], true) != 0
+					alive[i] = certProcess(uniquePIDs[i]) != 0
 				}
 			}()
 		}

@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -48,6 +49,66 @@ const (
 
 // DefaultQuotaProviders are probed when no custom [quota.accounts.*] are set.
 var DefaultQuotaProviders = []string{"agy", "claude", "codex", "grok", "copilot", "opencode-go"}
+
+func authHTTPDoLimit(req *http.Request, maxBytes int64) (int, []byte, error) {
+	resp, err := authHTTPClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	return resp.StatusCode, body, err
+}
+
+func authHTTPDo256K(req *http.Request) (int, []byte, error) {
+	return authHTTPDoLimit(req, 256*1024)
+}
+
+func minorToMajor(minor float64, exp int) float64 {
+	if exp <= 0 {
+		exp = 2
+	}
+	return round(minor/math.Pow10(exp), 2)
+}
+
+func queryOpenCodeCredentialDB(dbPath, integrationID string, parse func([]byte) bool) bool {
+	sql := "SELECT value FROM credential WHERE integration_id = '" + integrationID +
+		"' AND COALESCE(active, 1) != 0 ORDER BY COALESCE(active, 1) DESC, time_updated DESC LIMIT 1;"
+	raw, err := runCursorSQLite(dbPath, sql)
+	if err != nil {
+		return false
+	}
+	for _, row := range splitSQLiteASCII(raw) {
+		if len(row) < 1 {
+			continue
+		}
+		if val := strings.TrimSpace(row[0]); val != "" && parse([]byte(val)) {
+			return true
+		}
+	}
+	return false
+}
+
+func readOpenCodeAuthJSONEntry(path, integrationID string, foldCase bool) (json.RawMessage, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var entries map[string]json.RawMessage
+	if json.Unmarshal(data, &entries) != nil {
+		return nil, false
+	}
+	if raw, ok := entries[integrationID]; ok {
+		return raw, true
+	}
+	for k, v := range entries {
+		trimmed := strings.TrimRight(k, "/")
+		if trimmed == integrationID || (foldCase && strings.EqualFold(trimmed, integrationID)) {
+			return v, true
+		}
+	}
+	return nil, false
+}
 
 // SupportedQuotaProviders are all providers accepted by [quota.accounts.*]
 // config validation and explicit --provider filters (including optional probes
@@ -1037,31 +1098,6 @@ func parseCodexWhamUsageJSON(raw []byte, q *AccountQuota) bool {
 	return len(q.Windows) > 0 || q.Plan != "" || q.Account != ""
 }
 
-// codexAuthAccount reads only the non-secret account_id from <codexHome>/auth.json.
-func codexAuthAccount(codexHome string) string {
-	if codexHome == "" {
-		if v := strings.TrimSpace(os.Getenv("CODEX_HOME")); v != "" {
-			codexHome = expandUser(v)
-		} else {
-			codexHome = filepath.Join(homeDir(), ".codex")
-		}
-	}
-	data, err := os.ReadFile(filepath.Join(codexHome, "auth.json"))
-	if err != nil {
-		return ""
-	}
-	var doc struct {
-		AccountID string `json:"account_id"`
-		Tokens    struct {
-			AccountID string `json:"account_id"`
-		} `json:"tokens"`
-	}
-	if json.Unmarshal(data, &doc) != nil {
-		return ""
-	}
-	return strings.TrimSpace(firstNonEmpty(doc.Tokens.AccountID, doc.AccountID))
-}
-
 func staticLocalLimits(limits map[string]LocalLimit) func() map[string]LocalLimit {
 	if limits == nil {
 		return nil
@@ -1383,10 +1419,8 @@ func parseCopilotUserJSON(raw []byte, q *AccountQuota) bool {
 		}
 		q.Payable.Summary = strings.Join(parts, " · ")
 	}
-	return len(q.Windows) > 0 || q.LoginOrPlanPresent()
+	return len(q.Windows) > 0 || q.Account != "" || q.Plan != ""
 }
-
-func (q *AccountQuota) LoginOrPlanPresent() bool { return q.Account != "" || q.Plan != "" }
 
 // claudeStatusLinePath stores the latest rate-limit snapshot ingested via
 // "agent-coord quota --ingest-claude".
@@ -1657,16 +1691,6 @@ func parseClaudeOAuthExtras(raw []byte, q *AccountQuota) {
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return
-	}
-	minorToMajor := func(minor float64, exp int) float64 {
-		div := 1.0
-		for i := 0; i < exp; i++ {
-			div *= 10
-		}
-		if div == 1 && exp == 0 {
-			div = 100
-		}
-		return round(minor/div, 2)
 	}
 	if doc.ExtraUsage != nil || doc.Spend != nil || doc.PromoCredits != nil {
 		p := &QuotaPayable{Currency: "USD", Mode: "off"}
@@ -2029,9 +2053,6 @@ func fetchClaudeQuota(name string, cfg *QuotaAccountConfig, now int64) AccountQu
 				q.Windows = nil
 				q.Payable = nil
 				q.ResetCredits = nil
-				if q.Plan == "" {
-					q.Plan = "free"
-				}
 				classifyQuota(&q)
 				return q
 			}
@@ -2270,7 +2291,7 @@ func localQuotaIdentityWithLimits(tgt quotaTarget, prev *AccountQuota, getLocalL
 		if tgt.cfg != nil {
 			codexHome = tgt.cfg.CodexHome
 		}
-		account = codexAuthAccount(codexHome)
+		_, account = codexOAuthCreds(codexHome)
 		localLimits := resolveLocalLimits(getLocalLimits)
 		for _, k := range sortedKeys(localLimits) {
 			lim := localLimits[k]

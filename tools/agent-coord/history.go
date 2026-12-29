@@ -1007,20 +1007,33 @@ func sum(values []float64) float64 {
 	return total
 }
 
+// monthlyJSONLFiles returns sorted *.jsonl* paths in dir whose YYYY-MM stem is
+// at or after since's UTC month (when since > 0).
+func monthlyJSONLFiles(dir string, since float64) []string {
+	minMonth := ""
+	if since > 0 {
+		minMonth = time.Unix(int64(since), 0).UTC().Format("2006-01")
+	}
+	paths, _ := filepath.Glob(filepath.Join(dir, "*.jsonl*"))
+	sort.Strings(paths)
+	var out []string
+	for _, p := range paths {
+		stem := strings.SplitN(filepath.Base(p), ".", 2)[0]
+		if !monthPattern.MatchString(stem) || (minMonth != "" && stem < minMonth) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // readJobs returns job records that ended at or after since, oldest file first.
 func readJobs(since float64, dir string) []map[string]any {
 	if dir == "" {
 		dir = filepath.Join(filepath.Dir(StateFile), "jobs")
 	}
-	month := time.Unix(int64(math.Max(since, 0)), 0).UTC().Format("2006-01")
-	paths, _ := filepath.Glob(filepath.Join(dir, "*.jsonl*"))
-	sort.Strings(paths)
 	var records []map[string]any
-	for _, path := range paths {
-		name := strings.SplitN(filepath.Base(path), ".", 2)[0]
-		if !monthPattern.MatchString(name) || name < month {
-			continue
-		}
+	for _, path := range monthlyJSONLFiles(dir, since) {
 		records = append(records, readJobFile(path, since)...)
 	}
 	return records
@@ -1539,7 +1552,7 @@ func summarizeJobs(records []map[string]any, by string) []map[string]any {
 			if v, ok := num(r["ca"]); ok {
 				avgCores = append(avgCores, math.Max(0, v))
 			}
-			if v, ok := num(r["mu"]); ok && has(r, "mu") && !truthy(r["rs"]) {
+			if v, ok := num(r["mu"]); ok && !truthy(r["rs"]) {
 				memPeaks = append(memPeaks, v)
 			}
 			reqCores = append(reqCores, numOr(r, "c", 0))

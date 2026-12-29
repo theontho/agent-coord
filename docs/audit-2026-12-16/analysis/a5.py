@@ -19,7 +19,6 @@ for h,(C,M) in HOSTS.items():
         j=jobs.get(i)
         if not j or j.get('r',0)<=0 or 'cu' not in j: continue
         A=(j['cu']+j.get('cs',0))/j['r']; P=j.get('cps'); P=min(P,j['c']) if P else A
-        short=j['r']<30
         k='fits by measured peak' if F>=max(P,0.5) else ('fits by average use only' if F>=A else 'no room even at real use')
         cat[k]+=1;hrs[k]+=j.get('w',0)/3600;n+=1
     print(f'\n===== {h}: {n} cores-waits joined to telemetry')

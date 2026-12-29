@@ -56,7 +56,7 @@ func cmdFleetExport(a *Args) error {
 	// Emit status first before launching concurrent section writers so the JSON
 	// payload always starts with `{"status":`, required by partial-response
 	// recovery in parseFleetRemotePayload.
-	if st, err := callFn(map[string]any{"op": "status"}, "", 0, false); err == nil && st != nil && st["error"] == nil {
+	if st, err := callFn(map[string]any{"op": "status"}, "", 0); err == nil && st != nil && st["error"] == nil {
 		writeVal("status", st)
 	} else {
 		writeRaw("status", nil)
@@ -71,7 +71,7 @@ func cmdFleetExport(a *Args) error {
 		defer wg.Done()
 		if inb, err := callFn(map[string]any{
 			"op": "inbox", "agent": a.Agent, "peek": true, "everyone": true, "all": true,
-		}, "", 0, false); err == nil && inb != nil && inb["error"] == nil {
+		}, "", 0); err == nil && inb != nil && inb["error"] == nil {
 			writeVal("inbox", inb)
 		} else {
 			writeRaw("inbox", nil)
@@ -140,7 +140,7 @@ func cmdFleetExport(a *Args) error {
 		// Try running meter daemon for rollup/usage first unless --local is set.
 		servedFromDaemon := false
 		if !a.Local {
-			if r, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 0, false); err == nil && r != nil && r["error"] == nil {
+			if r, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 0); err == nil && r != nil && r["error"] == nil {
 				writeVal("rollup", r)
 				servedFromDaemon = true
 				uReq := map[string]any{"op": "usage", "since": 86400.0, "by": "agent", "live": true}
@@ -151,7 +151,7 @@ func cmdFleetExport(a *Args) error {
 						uReq["filter_agent"] = agentFilter
 					}
 				}
-				if ur, uerr := callFn(uReq, "", 0, false); uerr == nil && ur != nil && ur["error"] == nil {
+				if ur, uerr := callFn(uReq, "", 0); uerr == nil && ur != nil && ur["error"] == nil {
 					writeVal("usage", ur)
 				} else {
 					t := ensureTracker()
@@ -166,7 +166,7 @@ func cmdFleetExport(a *Args) error {
 					if agentFilter != "" {
 						rReq["filter_agent"] = agentFilter
 					}
-					if rr, rerr := callFn(rReq, "", 0, false); rerr == nil && rr != nil && rr["error"] == nil {
+					if rr, rerr := callFn(rReq, "", 0); rerr == nil && rr != nil && rr["error"] == nil {
 						writeVal("repos", rr)
 					} else {
 						writeVal("repos", ensureTracker().Query(since, "repo", agentFilter, false, now))

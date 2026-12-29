@@ -606,25 +606,6 @@ func (r rawStr) len() int {
 	return len(r.raw)
 }
 
-func keepClaudeJSON(depth int, key []byte) bool {
-	switch depth {
-	case 0:
-		switch string(key) {
-		case "type", "sessionId", "cwd", "gitBranch", "isSidechain", "timestamp", "requestId", "message", "customTitle", "aiTitle":
-			return true
-		}
-		return false
-	case 1:
-		switch string(key) {
-		case "id", "model", "stop_reason", "usage":
-			return true
-		}
-		return false
-	default:
-		return true
-	}
-}
-
 func parseClaudeLine(line []byte, ctx *ParseCtx, seen *SeenResponses, prices *PriceTable, out *ParseOut) {
 	head := line
 	if len(head) > 512 {

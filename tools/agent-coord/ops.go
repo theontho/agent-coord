@@ -259,7 +259,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	if cores <= 0 || mem < 0 {
 		return errorReply("cores must be positive and mem not negative")
 	}
-	high, ranged, err := maxCores(req, cores)
+	_, ranged, err := maxCores(req, cores)
 	if err != "" {
 		return errorReply("%s", err)
 	}
@@ -271,14 +271,10 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			"--exclusive-lock, --headroom), --io, --reserve, --from-reservation and hold take a fixed --cores")
 	}
 	scoped := strList(req["exclusive_locks"])
-	headroom := 0.0
-	if truthy(req["headroom"]) {
-		headroom = getFloat(req, "headroom", 0)
-	}
 	if len(scoped) > 0 && truthy(req["exclusive"]) {
 		return errorReply("--exclusive already excludes everything; drop --exclusive-lock")
 	}
-	if headroom < 0 {
+	if truthy(req["headroom"]) && getFloat(req, "headroom", 0) < 0 {
 		return errorReply("headroom must not be negative")
 	}
 	expect, hasExpect := req["expect"]
@@ -292,30 +288,21 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	if truthy(req["reserve"]) && !hasExpect {
 		return errorReply("--reserve needs --expect (reserved leases never learn a run time)")
 	}
-	if hasExpect && !validExpect(expect) {
-		return errorReply("expect must be a positive finite duration")
+	estimate, source, bad := c.resolveLeaseExpect(req, agent, valueText(req["label"]))
+	if bad != "" {
+		return errorReply("%s", bad)
 	}
-	if seconds, _ := num(expect); hasExpect && truthy(req["exclusive"]) && !truthy(req["running"]) && seconds > ExclusiveMaxExpect {
+	if hasExpect && truthy(req["exclusive"]) && !truthy(req["running"]) && estimate > ExclusiveMaxExpect {
 		return errorReply("--exclusive stops all other work, so it is for runs under %.0f min; for a long timing run "+
 			"use --exclusive-lock NAME (e.g. gpu) with --headroom N", ExclusiveMaxExpect/60)
 	}
-	var peak int64
 	if truthy(req["peak"]) {
 		p, ok := num(req["peak"])
 		if !ok || p < 0 || p > mem {
 			return errorReply("--peak must be a size no larger than --mem")
 		}
-		peak = int64(p)
 	}
 	label := valueText(req["label"])
-	var estimate float64
-	var source string
-	if hasExpect {
-		estimate, _ = num(expect)
-		source = "explicit"
-	} else {
-		estimate, source = c.estimate(agent, label)
-	}
 	disk := map[string]int64{}
 	for path, size := range sizeMap(req["disk"]) {
 		mount := c.mountOf(path)
@@ -347,7 +334,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 		Cores: cores, Mem: int64(mem), Label: label, Exclusive: truthy(req["exclusive"]),
 		Asked: now, Cwd: getStr(req, "cwd", ""), Locks: c.requestLocks(req, scoped, label),
 		Expect: estimate, ExpectSource: source, Disk: disk,
-		DiskSlotSize: diskSlotSize, DiskSlotReq: diskSlotReq, DiskSlotKeep: truthy(req["disk_slot_keep"]),
+		DiskSlotKeep: truthy(req["disk_slot_keep"]),
 	}
 	lease.PIDStart = c.pidStart(lease.PID)
 	// Only set when used, so the state stays readable by older versions.
@@ -357,18 +344,15 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	lease.IO = truthy(req["io"])
 	lease.ExclusiveMemory = truthy(req["exclusive_memory"])
 	lease.Reserve = truthy(req["reserve"])
-	lease.Peak = peak
-	if truthy(req["repo"]) {
-		lease.Repo = truncateRunes(valueText(req["repo"]), 100)
-	}
-	if truthy(req["project"]) {
-		lease.Project = truncateRunes(valueText(req["project"]), 100)
-	}
-	if isInt(req["client"]) {
-		v, _ := num(req["client"])
-		lease.Client = int(v)
-	}
 	running := truthy(req["running"])
+	if truthy(req["resizable"]) && !running {
+		// The client runs the command in a scope of this name; the service
+		// resizes only scopes it named, by that exact name.
+		lease.Scope = scopeFor(lease)
+	}
+	if bad := c.applyLeaseCommonOpts(lease, req, !running, true); bad != "" {
+		return errorReply("%s", bad)
+	}
 	if truthy(req["scoped"]) && !running {
 		// The client runs the command in a scope in this slice (Linux).
 		lease.Slice, lease.CPUWeight = projectSlice(c.project(lease)), "100"
@@ -376,25 +360,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 			lease.CPUWeight = "idle"
 		}
 	}
-	if truthy(req["resizable"]) && !running {
-		// The client runs the command in a scope of this name; the service
-		// resizes only scopes it named, by that exact name.
-		lease.Scope = scopeFor(lease)
-	}
-	if ranged && high > cores {
-		// Queued at MIN; granted up to MAX. Resized while running only if it
-		// runs in a scope (else fixed at the size it starts with: MIN).
-		lease.MinCores, lease.MaxCores = cores, math.Min(high, c.capacityCores())
-		lease.Elastic = lease.Scope != "" && lease.MaxCores > cores
-		if lease.MaxCores <= cores {
-			lease.MinCores, lease.MaxCores = 0, 0
-		}
-	}
 	lease.PrivateTmp = truthy(req["private_tmp"]) && !running
-	if truthy(req["priority"]) && !running {
-		lease.Priority = valueText(req["priority"])
-	}
-	lease.Headroom = headroom
 	lease.ShareCapable = truthy(req["share_capable"])
 	lease.Shared = c.shareable(lease)
 	if isInt(req["attempt"]) && !running {
@@ -895,7 +861,6 @@ func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 		}
 		c.post(agent, target.Agent, fmt.Sprintf("I force-released your lease %s (%s).", id, target.Label))
 	}
-	found := false
 	out := reply{"released": true}
 	for _, held := range []bool{true, false} {
 		list := &c.State.Queue
@@ -906,15 +871,11 @@ func (c *Coordinator) opRelease(req map[string]any, agent string) reply {
 		for _, x := range *list {
 			if x.ID == id {
 				c.memoryKillReply(x, c.logEnd(x, held, extra), out)
-				found = true
 			} else {
 				kept = append(kept, x)
 			}
 		}
 		*list = kept
-	}
-	if !found {
-		return errorReply("no lease %s", id)
 	}
 	return out
 }
@@ -954,21 +915,80 @@ func (c *Coordinator) opNotice(req map[string]any, _ string) reply {
 	return reply{"sent": c.State.Next - 1}
 }
 
+func (c *Coordinator) resolveLeaseExpect(req map[string]any, agent, label string) (float64, string, string) {
+	expect, hasExpect := req["expect"]
+	hasExpect = hasExpect && expect != nil
+	if hasExpect {
+		if !validExpect(expect) {
+			return 0, "", "expect must be a positive finite duration"
+		}
+		seconds, _ := num(expect)
+		return seconds, "explicit", ""
+	}
+	seconds, source := c.estimate(agent, label)
+	return seconds, source, ""
+}
+
+func (c *Coordinator) applyLeaseCommonOpts(lease *Lease, req map[string]any, setPriority, elasticScopeRequired bool) string {
+	if truthy(req["headroom"]) {
+		lease.Headroom = getFloat(req, "headroom", 0)
+	}
+	if truthy(req["disk_slot_size"]) {
+		if v, ok := num(req["disk_slot_size"]); ok && v > 0 {
+			lease.DiskSlotSize = int64(v)
+		}
+	}
+	if truthy(req["disk_slot_req"]) {
+		lease.DiskSlotReq = strings.TrimSpace(valueText(req["disk_slot_req"]))
+	}
+	if truthy(req["peak"]) {
+		lease.Peak = min(int64(getFloat(req, "peak", 0)), lease.Mem)
+	}
+	if truthy(req["priority"]) {
+		p := valueText(req["priority"])
+		if !knownPriority(p) {
+			return fmt.Sprintf("unknown priority %s (known: %s)", quoteText(p), strings.Join(Priorities, ", "))
+		}
+		if setPriority {
+			lease.Priority = p
+		}
+	}
+	if truthy(req["project"]) {
+		lease.Project = truncateRunes(valueText(req["project"]), 100)
+	}
+	if truthy(req["repo"]) {
+		lease.Repo = truncateRunes(valueText(req["repo"]), 100)
+	}
+	if isInt(req["client"]) {
+		v, _ := num(req["client"])
+		lease.Client = int(v)
+	}
+	high, ranged, bad := maxCores(req, lease.Cores)
+	if bad != "" {
+		return bad
+	}
+	if ranged && high > lease.Cores {
+		lease.MinCores, lease.MaxCores = lease.Cores, math.Min(high, c.capacityCores())
+		if elasticScopeRequired {
+			lease.Elastic = lease.Scope != "" && lease.MaxCores > lease.Cores
+		} else {
+			lease.Elastic = truthy(req["resizable"]) && lease.MaxCores > lease.Cores
+		}
+		if lease.MaxCores <= lease.Cores {
+			lease.MinCores, lease.MaxCores = 0, 0
+		}
+	}
+	return ""
+}
+
 func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 	if bad := c.validateExclusiveMemory(req); bad != "" {
 		return errorReply("%s", bad)
 	}
-	expect, hasExpect := req["expect"]
-	hasExpect = hasExpect && expect != nil
-	if hasExpect && !validExpect(expect) {
-		return errorReply("expect must be a positive finite duration")
-	}
 	label := getStr(req, "label", "")
-	seconds, source := 0.0, "explicit"
-	if hasExpect {
-		seconds, _ = num(expect)
-	} else {
-		seconds, source = c.estimate(agent, label)
+	seconds, source, bad := c.resolveLeaseExpect(req, agent, label)
+	if bad != "" {
+		return errorReply("%s", bad)
 	}
 	scoped := strList(req["exclusive_locks"])
 	io := truthy(req["io"])
@@ -981,44 +1001,8 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		Exclusive:       truthy(req["exclusive"]), Locks: c.requestLocks(req, scoped, label),
 		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, ExpectSource: source,
 		Agent: agent, Label: label}
-	if truthy(req["headroom"]) {
-		probe.Headroom = getFloat(req, "headroom", 0)
-	}
-	if truthy(req["disk_slot_size"]) {
-		if v, ok := num(req["disk_slot_size"]); ok && v > 0 {
-			probe.DiskSlotSize = int64(v)
-		}
-	}
-	if truthy(req["disk_slot_req"]) {
-		probe.DiskSlotReq = strings.TrimSpace(valueText(req["disk_slot_req"]))
-	}
-	if truthy(req["peak"]) {
-		probe.Peak = min(int64(getFloat(req, "peak", 0)), probe.Mem)
-	}
-	if truthy(req["priority"]) {
-		p := valueText(req["priority"])
-		if !knownPriority(p) {
-			return errorReply("unknown priority %s (known: %s)", quoteText(p), strings.Join(Priorities, ", "))
-		}
-		probe.Priority = p
-	}
-	if truthy(req["project"]) {
-		probe.Project = truncateRunes(valueText(req["project"]), 100)
-	}
-	if truthy(req["repo"]) {
-		probe.Repo = truncateRunes(valueText(req["repo"]), 100)
-	}
-	if isInt(req["client"]) {
-		v, _ := num(req["client"])
-		probe.Client = int(v)
-	}
-	high, ranged, bad := maxCores(req, probe.Cores)
-	if bad != "" {
+	if bad := c.applyLeaseCommonOpts(probe, req, true, false); bad != "" {
 		return errorReply("%s", bad)
-	}
-	if ranged && high > probe.Cores {
-		probe.MinCores, probe.MaxCores = probe.Cores, math.Min(high, c.capacityCores())
-		probe.Elastic = truthy(req["resizable"]) && probe.MaxCores > probe.Cores
 	}
 	if probe.DiskSlotSize > 0 || probe.DiskSlotReq != "" {
 		c.reloadDiskPool()
@@ -1100,7 +1084,7 @@ func (c *Coordinator) opLock(req map[string]any, agent string) reply {
 	if held && lock.Agent != agent {
 		return errorReply("%s is held by %s", name, c.lockOwner(name, ""))
 	}
-	if busy := c.lockBusy(name, ""); busy != "" && !held {
+	if busy := c.lockShort(name, "", 1); busy != "" && !held {
 		return errorReply("%s", busy)
 	}
 	now := c.now()

@@ -630,10 +630,8 @@ func Parse(text string) (*Config, error) {
 	var targetArgKeys []string
 	var unknown []string
 	for _, key := range md.Undecoded() {
-		if len(key) >= 2 && key[0] == "certification" && strings.HasSuffix(key[1], "_args") {
-			if len(key) == 2 {
-				targetArgKeys = append(targetArgKeys, key[1])
-			}
+		if len(key) == 2 && key[0] == "certification" && strings.HasSuffix(key[1], "_args") {
+			targetArgKeys = append(targetArgKeys, key[1])
 			continue
 		}
 		unknown = append(unknown, key.String())

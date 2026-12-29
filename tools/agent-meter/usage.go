@@ -2544,9 +2544,9 @@ func agySessionFromPath(path string) string {
 	return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
 }
 
-func applyAgyMetaToTask(meta map[string]agyMetaEntry, path string, ctx *ParseCtx) {
+func applyAgyMetaToCtx(meta map[string]agyMetaEntry, path string, ctx *ParseCtx) (changed bool) {
 	if len(meta) == 0 {
-		return
+		return false
 	}
 	sess := ctx.Session
 	if sess == "" {
@@ -2554,18 +2554,26 @@ func applyAgyMetaToTask(meta map[string]agyMetaEntry, path string, ctx *ParseCtx
 	}
 	e, ok := meta[sess]
 	if !ok {
-		return
+		return false
 	}
-	if e.Cwd != "" && (ctx.Cwd == "" || strings.Contains(filepath.ToSlash(ctx.Cwd), "/antigravity-cli/worktrees/")) {
+	if e.Cwd != "" && (ctx.Cwd == "" || strings.Contains(filepath.ToSlash(ctx.Cwd), "/antigravity-cli/worktrees/")) && ctx.Cwd != e.Cwd {
 		ctx.Cwd = e.Cwd
+		changed = true
 	}
 	if e.Title != "" && ctx.Title == "" {
 		ctx.Title = e.Title
+		changed = true
 	}
 	if e.Parent != "" && ctx.ParentSession == "" {
 		ctx.ParentSession = e.Parent
 		ctx.Sub = true
+		changed = true
 	}
+	return changed
+}
+
+func applyAgyMetaToTask(meta map[string]agyMetaEntry, path string, ctx *ParseCtx) {
+	_ = applyAgyMetaToCtx(meta, path, ctx)
 }
 
 func (u *UsageTracker) applyAgyMetadataLocked(meta map[string]agyMetaEntry) {
@@ -2576,27 +2584,7 @@ func (u *UsageTracker) applyAgyMetadataLocked(meta map[string]agyMetaEntry) {
 		if tf == nil || tf.Kind != "agy" {
 			continue
 		}
-		sess := tf.Ctx.Session
-		if sess == "" {
-			sess = agySessionFromPath(path)
-		}
-		e, ok := meta[sess]
-		if !ok {
-			continue
-		}
-		if e.Cwd != "" && (tf.Ctx.Cwd == "" || strings.Contains(filepath.ToSlash(tf.Ctx.Cwd), "/antigravity-cli/worktrees/")) && tf.Ctx.Cwd != e.Cwd {
-			tf.Ctx.Cwd = e.Cwd
-			u.dirty = true
-			u.bumpStateRevLocked()
-		}
-		if e.Title != "" && tf.Ctx.Title == "" {
-			tf.Ctx.Title = e.Title
-			u.dirty = true
-			u.bumpStateRevLocked()
-		}
-		if e.Parent != "" && tf.Ctx.ParentSession == "" {
-			tf.Ctx.ParentSession = e.Parent
-			tf.Ctx.Sub = true
+		if applyAgyMetaToCtx(meta, path, &tf.Ctx) {
 			u.dirty = true
 			u.bumpStateRevLocked()
 		}
@@ -3231,7 +3219,7 @@ func cmdUsage(a *Args) error {
 		if a.FilterAgent != "" {
 			req["filter_agent"] = a.FilterAgent
 		}
-		if r, err := callFn(req, "", 0, false); err == nil && r["error"] == nil {
+		if r, err := callFn(req, "", 0); err == nil && r["error"] == nil {
 			if raw, err := json.Marshal(r); err == nil && json.Unmarshal(raw, &rep) == nil {
 				printUsageReport(&rep, a.JSON, a.Live)
 				return nil

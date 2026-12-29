@@ -15,6 +15,7 @@ package prcoord
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -612,15 +613,8 @@ func remoteAgentsWindowsStartAgent(ctx context.Context, host, name, prompt, sess
 		return err
 	}
 	recordAgentLaunch(name, host)
-	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, cmpOr(string(started.PID), "unknown"))
+	fmt.Fprintf(app.Stdout, "started agent %s on %s (pid %s)\n", name, host, cmp.Or(string(started.PID), "unknown"))
 	return nil
-}
-
-func cmpOr(s, def string) string {
-	if s == "" {
-		return def
-	}
-	return s
 }
 
 func remoteAgentsWindowsStop(ctx context.Context, host, name, session string) error {
@@ -675,7 +669,7 @@ func remoteAgentsWindowsMain(ctx context.Context, command string, args remoteAge
 			return err
 		}
 		for _, rec := range data.Agents {
-			fmt.Fprintf(app.Stdout, "%s\t%s\t%s\n", rec.Name, rec.State(), cmpOr(rec.Started, "-"))
+			fmt.Fprintf(app.Stdout, "%s\t%s\t%s\n", rec.Name, rec.State(), cmp.Or(rec.Started, "-"))
 		}
 		if session != "" {
 			fmt.Fprintf(app.Stdout, "environment session %s: %s\n", session, data.Env)

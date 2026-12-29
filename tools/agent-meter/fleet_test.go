@@ -763,7 +763,7 @@ func TestFleetCollectLocalHost(t *testing.T) {
 		},
 	})
 
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		if req["op"] == "status" {
 			return map[string]any{
 				"capacity": map[string]any{"cores": 10.0, "mem": float64(32 * GiB)},
@@ -1879,4 +1879,82 @@ func BenchmarkFleetCache(b *testing.B) {
 			wg.Wait()
 		}
 	})
+}
+
+func TestResliceFleetSnapshotPreservesJobsPower(t *testing.T) {
+	now := int64(1800000000)
+	base := FleetSnapshot{
+		FetchedAt: now,
+		SinceSec:  7 * 86400,
+		By:        "agent",
+		Hosts:     []FleetHostSummary{{Host: "local", Local: true, Online: true}},
+		RecentJobs: []TuiJobSummary{
+			{ID: "j1", Host: "local", StartTS: now - 3600, EndTS: now - 3500, EnergyTotalWh: 10, PowerCostUSD: 0.01, Currency: "$"},
+			{ID: "j2", Host: "local", StartTS: now - 3*86400, EndTS: now - 3*86400 + 60, EnergyTotalWh: 20, PowerCostUSD: 0.02, Currency: "$"},
+		},
+		JobsPower: &TuiPowerTotals{
+			TotalWh:    150,
+			ByCurrency: map[string]float64{"$": 0.15},
+		},
+	}
+
+	// Same-window reslice (e.g. changing By or AgentFilter) must preserve untruncated JobsPower.
+	same := resliceFleetSnapshotFromRollups(base, nil, FleetOptions{SinceSec: 7 * 86400, By: "model", AgentFilter: "claude"}, now)
+	if same.JobsPower == nil || same.JobsPower.TotalWh != 150 || same.JobsPower.ByCurrency["$"] != 0.15 {
+		t.Fatalf("same-window reslice dropped/altered JobsPower: %+v", same.JobsPower)
+	}
+	// Returned JobsPower must be a defensive copy.
+	same.JobsPower.TotalWh = 999
+	if base.JobsPower.TotalWh != 150 {
+		t.Fatalf("reslice shared JobsPower pointer with base snapshot")
+	}
+
+	// Narrowed window must not carry stale full-window JobsPower.
+	narrow := resliceFleetSnapshotFromRollups(base, nil, FleetOptions{SinceSec: 86400, By: "agent"}, now)
+	if narrow.JobsPower != nil {
+		t.Fatalf("narrowed window should clear stale full-window JobsPower, got %+v", narrow.JobsPower)
+	}
+	if len(narrow.RecentJobs) != 1 || narrow.RecentJobs[0].ID != "j1" {
+		t.Fatalf("narrowed RecentJobs = %+v, want [j1]", narrow.RecentJobs)
+	}
+}
+
+func TestMergeFleetLinkedReportsImplicitUSDNormalization(t *testing.T) {
+	repA := LinkedUsageReport{
+		SinceSec: 86400,
+		PRs: []LinkedPR{{
+			Key:            "proj#1",
+			CoordPowerCost: 0.25,
+			CoordCurrency:  "", // implicit "$"
+		}},
+	}
+	repB := LinkedUsageReport{
+		SinceSec: 86400,
+		PRs: []LinkedPR{{
+			Key:            "proj#1",
+			CoordPowerCost: 0.75,
+			CoordCurrency:  "$",
+		}},
+	}
+	merged := mergeFleetLinkedReports([]LinkedUsageReport{repA, repB}, 86400, "", 10)
+	if len(merged.PRs) != 1 {
+		t.Fatalf("merged PRs = %+v, want 1", merged.PRs)
+	}
+	if merged.PRs[0].CoordPowerCost != 1.0 || merged.PRs[0].CoordCurrency != "$" {
+		t.Fatalf("implicit USD PRs dropped or mis-summed: %+v", merged.PRs[0])
+	}
+
+	// Genuinely mixed currencies (implicit "$" + "EUR") must still zero out.
+	repEUR := LinkedUsageReport{
+		SinceSec: 86400,
+		PRs: []LinkedPR{{
+			Key:            "proj#1",
+			CoordPowerCost: 0.50,
+			CoordCurrency:  "EUR",
+		}},
+	}
+	mixed := mergeFleetLinkedReports([]LinkedUsageReport{repA, repEUR}, 86400, "", 10)
+	if mixed.PRs[0].CoordPowerCost != 0 || mixed.PRs[0].CoordCurrency != "" {
+		t.Fatalf("mixed currency PR should zero CoordPowerCost, got %+v", mixed.PRs[0])
+	}
 }

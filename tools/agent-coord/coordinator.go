@@ -370,8 +370,10 @@ type Coordinator struct {
 	outsideAt   float64
 	outsideSeen []outsideAgent
 	outside     []outsideAgent
-	hostMark    *hostMark      // the last host sample (hostsample.go)
-	thawFailed  map[string]int // lease ID -> failed attempts to resume it
+	hostMark    *hostMark             // the last host sample (hostsample.go)
+	thawFailed  map[string]int        // lease ID -> failed attempts to resume it
+	thawing     map[string]bool       // lease IDs with an async thaw in flight
+	unitQueues  map[string][]unitTask // per-unit FIFO queue for async unit operations
 	press       pressureState
 	pen         penaltyState
 	unitWG      sync.WaitGroup
@@ -2044,6 +2046,7 @@ func (c *Coordinator) refreshTracking(stamp float64) {
 		if pid != x.PID {
 			for _, name := range sortedKeys(x.PhaseLocks) {
 				c.phaseRelease(x, name)
+				c.cool(name, "holder died")
 			}
 			x.PID, x.PIDStart = pid, c.pidStart(pid)
 			c.forgetCPU(x.ID)

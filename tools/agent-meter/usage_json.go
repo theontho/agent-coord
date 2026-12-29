@@ -207,6 +207,20 @@ func (s *jsonFilterScanner) readBool() bool {
 
 // readFloat64 reads a JSON number as float64. Returns (val, isNum). Non-numbers
 // are skipped and return (0, false).
+func parseUnsignedFastInt64(raw []byte) (int64, bool) {
+	if len(raw) == 0 || len(raw) > 15 || raw[0] < '0' || raw[0] > '9' {
+		return 0, false
+	}
+	var n int64
+	for _, ch := range raw {
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(ch-'0')
+	}
+	return n, true
+}
+
 func (s *jsonFilterScanner) readFloat64() (float64, bool) {
 	s.skipWS()
 	if s.i >= len(s.b) {
@@ -226,19 +240,8 @@ func (s *jsonFilterScanner) readFloat64() (float64, bool) {
 		return 0, false
 	}
 	raw := s.b[start:s.i]
-	if len(raw) <= 15 && raw[0] >= '0' && raw[0] <= '9' {
-		var n int64
-		allDigits := true
-		for _, ch := range raw {
-			if ch < '0' || ch > '9' {
-				allDigits = false
-				break
-			}
-			n = n*10 + int64(ch-'0')
-		}
-		if allDigits {
-			return float64(n), true
-		}
+	if n, ok := parseUnsignedFastInt64(raw); ok {
+		return float64(n), true
 	}
 	f, err := strconv.ParseFloat(string(raw), 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
@@ -271,22 +274,8 @@ func (s *jsonFilterScanner) readInt64() int64 {
 	if raw[0] == '-' {
 		return 0
 	}
-	if len(raw) <= 15 {
-		var n int64
-		allDigits := true
-		for _, ch := range raw {
-			if ch < '0' || ch > '9' {
-				allDigits = false
-				break
-			}
-			n = n*10 + int64(ch-'0')
-		}
-		if allDigits {
-			if n > 1_000_000_000_000_000 {
-				return 1_000_000_000_000_000
-			}
-			return n
-		}
+	if n, ok := parseUnsignedFastInt64(raw); ok {
+		return n
 	}
 	f, err := strconv.ParseFloat(string(raw), 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
@@ -795,19 +784,8 @@ func (s *jsonFilterScanner) parseValue(depth int) (any, bool) {
 		}
 		raw := s.b[start:s.i]
 		// Fast path for non-negative integers up to 15 digits (all token counts).
-		if len(raw) <= 15 && raw[0] >= '0' && raw[0] <= '9' {
-			var n int64
-			allDigits := true
-			for _, c := range raw {
-				if c < '0' || c > '9' {
-					allDigits = false
-					break
-				}
-				n = n*10 + int64(c-'0')
-			}
-			if allDigits {
-				return float64(n), true
-			}
+		if n, ok := parseUnsignedFastInt64(raw); ok {
+			return float64(n), true
 		}
 		f, err := strconv.ParseFloat(string(raw), 64)
 		if err != nil {

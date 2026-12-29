@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -130,5 +131,48 @@ rpi4-hermes = { ssh = "mac@rpi4-hermes.ts.net", disconnected = true }
 	cfg := loadConfig(path)
 	if len(cfg.Errors) != 0 {
 		t.Fatalf("unexpected loadConfig errors: %v", cfg.Errors)
+	}
+}
+
+// Literal (single-quoted) strings and keys cannot contain a single quote, so
+// a missing comma or a run of quoted words must be a syntax error rather than
+// one string spanning the quotes.
+func TestTOMLRejectsSingleQuoteInsideLiteral(t *testing.T) {
+	for _, text := range []string{
+		"labels = ['a' 'b']\n",
+		"'a' 'b' = 1\n",
+		"x = 'a'b'\n",
+		"[t]\nv = { 'k' 'j' = 1 }\n",
+	} {
+		if got, err := parseTOML(text); err == nil {
+			t.Errorf("parseTOML(%q) = %v, want an error", text, got)
+		}
+	}
+}
+
+func TestTOMLScannerKeepsQuotedSyntaxLiteral(t *testing.T) {
+	got, err := parseTOML(`a = ['x,y', "p]#q", 'r"s'] # note
+"k.#" = "v\"#" # tail
+t = { 'n=1' = "{,}", m = [1, 2] }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"a":   []any{"x,y", "p]#q", `r"s`},
+		"k.#": `v"#`,
+		"t":   map[string]any{"n=1": "{,}", "m": []any{1.0, 2.0}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+	if !tomlScan(`x = "abc\"`, nil) || tomlScan(`x = 'a\'`, nil) {
+		t.Fatal("tomlScan mishandles escapes")
+	}
+	if _, closed, _ := tomlArrayScan(`[1, "]"`, 0); closed {
+		t.Fatal("tomlArrayScan mishandles quoted brackets")
+	}
+	if _, closed, _ := tomlArrayScan(`[[1], ']'] x`, 0); !closed {
+		t.Fatal("tomlArrayScan mishandles nested quoted brackets")
 	}
 }

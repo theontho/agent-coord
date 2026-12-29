@@ -271,6 +271,11 @@ func runStack(ctx context.Context, args []string) int {
 		commands[1] = append(commands[1], "--mutate")
 		commands = append(commands, []string{"supervise"}, []string{"train", "run"})
 	}
+	release, err := lockFile(filepath.Join(P.Data, "locks", "stack.lock"), false)
+	if err != nil {
+		return fail(err)
+	}
+	defer release()
 	type child struct {
 		name string
 		proc Process
@@ -297,11 +302,6 @@ func runStack(ctx context.Context, args []string) int {
 			}
 		}
 	}()
-	release, err := lockFile(filepath.Join(P.Data, "locks", "stack.lock"), false)
-	if err != nil {
-		return fail(err)
-	}
-	defer release()
 	if *landing {
 		if lead, err = newLeader(); err == nil {
 			err = lead.keep(ctx)

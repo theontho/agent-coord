@@ -125,6 +125,8 @@ func readBedsideDataset(dir string) (*BedsideDataset, error) {
 			rawBuckets[rawKey] = b
 			if approx {
 				approxKeys[rawKey] = true
+			} else {
+				delete(approxKeys, rawKey)
 			}
 		}
 		ds.FilesRead = append(ds.FilesRead, name)

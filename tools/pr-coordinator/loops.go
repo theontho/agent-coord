@@ -112,9 +112,6 @@ func loopsRecord(ctx context.Context, args ...string) error {
 	return runChecked(ctx, CLI(args...), CmdOpts{Timeout: ghTimeout})
 }
 
-// formatCount formats a runner count.
-func formatCount(n float64) string { return strconv.FormatFloat(n, 'f', -1, 64) }
-
 func loopsHeadline(ctx context.Context) error {
 	start := P.Cfg.Dashboard.HeadlineSince
 	if start == "" {
@@ -184,7 +181,7 @@ func loopsHeadline(ctx context.Context) error {
 	if len(blocked) > 0 {
 		text += fmt.Sprintf(" (%d blocked: %s)", len(blocked), strings.Join(blocked, " "))
 	}
-	text += fmt.Sprintf(" · runners %s running / %s waiting", formatCount(running), formatCount(waiting))
+	text += fmt.Sprintf(" · runners %s running / %s waiting", FormatFloat(running, -1), FormatFloat(waiting, -1))
 	return updateState(func(s *state.State) error {
 		s.Headline = text
 		coordRefresh(s)

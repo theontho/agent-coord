@@ -820,6 +820,14 @@ func (c *Coordinator) tooBig(req *Lease) string {
 	return ""
 }
 
+// isSmall is why()'s "small" request (it may borrow idle exclusive locks and
+// pass an idle --exclusive holder).
+func (c *Coordinator) isSmall(req *Lease) bool {
+	return c.cpuNeed(req) <= SmallCores && c.memNeed(req) <= SmallMem && !req.Exclusive &&
+		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
+		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
+}
+
 // why is (kind, reason) req can't start now, ignoring the line, or "" kind.
 // kind is a stable category (exclusive, lock:NAME, disk, cores, mem,
 // available, headroom, too-big) for the history.
@@ -845,9 +853,7 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 	if s != nil {
 		now = s.now
 	}
-	small := c.cpuNeed(req) <= SmallCores && c.memNeed(req) <= SmallMem && !req.Exclusive &&
-		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0 &&
-		req.DiskSlotSize == 0 && req.DiskSlotReq == ""
+	small := c.isSmall(req)
 	var exHolder *Lease
 	if s != nil {
 		exHolder = s.exclusiveHolder
@@ -927,21 +933,7 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		if s != nil {
 			borrow = s.idleBorrow(c)
 		} else {
-			for _, x := range leases {
-				if x.IO || x.Headroom != 0 || x.Reserve || len(x.ExclusiveLocks) == 0 {
-					continue
-				}
-				idle := true
-				for _, name := range x.ExclusiveLocks {
-					idle = idle && c.exclusiveIdle(x, name, now)
-				}
-				if idle {
-					if borrow == nil {
-						borrow = map[string]bool{}
-					}
-					borrow[x.ID] = true
-				}
-			}
+			borrow = c.borrowable(req)
 		}
 	}
 	var usedCores float64

@@ -317,7 +317,7 @@ func (c *Coordinator) remember(e map[string]any) {
 		return
 	}
 	run, runOK := num(e["run"])
-	if !endedOK(e) || !runOK || !isNumber(e["run"]) || math.IsInf(run, 0) || math.IsNaN(run) || run <= 0 {
+	if !endedOK(e) || !runOK || math.IsInf(run, 0) || math.IsNaN(run) || run <= 0 {
 		return
 	}
 	c.learnedDirty = true

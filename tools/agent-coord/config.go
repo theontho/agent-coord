@@ -258,7 +258,6 @@ var (
 	BedsideProcSample   = 8.0  // per-PID GPU/VRAM query cadence via bedside p <pids> (6-10 s)
 	RunsKept            = 20   // successful run times kept per agent/label for estimates
 	PredictRuns         = 2    // a holder's prediction is the mean of its label's newest runs (schedule.go)
-	JobsKeepMonthsFloor = 1
 	// Alerts (alerts.go), recorded only: history, status and the affected
 	// agent's inbox. Requests waiting while under AlertIdleBusy of the cores
 	// are busy and nothing has started for AlertIdleQueueAfter; a request

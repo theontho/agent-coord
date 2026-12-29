@@ -265,3 +265,29 @@ func TestReportListsTheLongestWaitsAndWhatHeldThemUp(t *testing.T) {
 		t.Fatalf("report:\n%s", got)
 	}
 }
+
+func TestCompactJobsRejectsMalformedMonthWithoutPanic(t *testing.T) {
+	err := compactJobs(t.TempDir(), "202601", 3)
+	if err == nil {
+		t.Fatal("expected error for malformed month without '-'")
+	}
+}
+
+func TestGzipMonthRemovesTempFileWhenRenameFails(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "2026-01.jsonl")
+	if err := os.WriteFile(src, []byte(`{"id":"L1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := src + ".gz"
+	// Creating a directory at target causes os.Rename(partial, target) to fail.
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipMonth(src); err == nil {
+		t.Fatal("expected gzipMonth error when rename target is a directory")
+	}
+	if _, err := os.Stat(target + ".tmp"); !os.IsNotExist(err) {
+		t.Fatalf("temporary file %s.tmp was leaked", target)
+	}
+}

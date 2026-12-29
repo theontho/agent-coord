@@ -110,8 +110,7 @@ QUOTA
   --ports N     A block of N free TCP ports for the lease, freed when it
                 ends: AGENT_COORD_PORT_BASE, AGENT_COORD_PORTS (and PORT when
                 N is 1). For ports that stay put across runs use
-                agent-coord serve                Run the service (its service manager does).
-  agent-coord ports.
+                agent-coord ports.
   --project NAME   Fair-share group: counts on its own only if NAME is listed
                 under [projects.NAME] in the config; otherwise the project is
                 the git repository (its main checkout's folder, worktrees
@@ -337,6 +336,7 @@ PROJECTS
   (bad values are ignored and shown in status).
 
 SERVICE (Windows; on Linux use systemctl --user ... agent-coord)
+  agent-coord serve                        Run the service (its service manager does).
   agent-coord service install|uninstall|start|stop|restart|status
       install starts the service at logon (HKCU Run key) and now. Without it,
       the CLI starts the service on demand.
@@ -501,7 +501,6 @@ type Args struct {
 	Peaks                  *string
 	Last                   int
 	Days                   float64
-	DaysSet                bool
 	By                     string
 	Top                    int
 	To                     string
@@ -524,34 +523,11 @@ type Args struct {
 	BaseProjID             int
 	DryRun                 bool
 
-	UsageBy        string // usage --by agent|provider|model|repo|day|host|pr
-	FilterAgent    string // usage --agent KIND
-	Limit          int    // usage --sessions --limit N
-	Live, Local    bool   // usage --live, --local
-	Sessions       bool   // usage --sessions (linked session trees + subagents + coord jobs + PRs)
-	Storage        bool   // usage --storage (agent storage disk usage breakdown)
-	Rollup         bool   // usage --rollup (compact 365d + rolling 24h pre-aggregated rollup)
-	RefreshPrices  bool   // usage --refresh-prices (refresh live pricing catalog + OpenRouter calibration)
-	Bedside        bool   // usage/report/jobs --bedside (merge bedside dataset)
-	BedsideDir     string // usage/report/jobs --bedside-dir DIR
-	BedsideCompare bool   // usage/report/jobs --bedside-compare
+	Bedside        bool   // report/jobs --bedside (merge bedside dataset)
+	BedsideDir     string // report/jobs --bedside-dir DIR
+	BedsideCompare bool   // report/jobs --bedside-compare
 	Overlay        string // jobs --overlay ID (query bedside Protocol 4 history for job window)
 	JobsGrouped    bool   // jobs --by set explicitly
-	Provider       string // quota --provider LIST
-	Refresh        bool   // quota --refresh, tui --refresh
-	Cached         bool   // quota --cached
-	IngestClaude   bool   // quota --ingest-claude
-	History        bool   // quota --history
-	Events         bool   // quota --events
-
-	Tab      string   // tui --tab overview|usage|quotas|sessions|leases|inbox
-	Dump     string   // tui --dump WxH
-	DumpANSI string   // tui --dump-ansi WxH
-	Keys     string   // tui --keys STR
-	Interval *float64 // tui --interval D
-	NoColor  bool     // tui --no-color
-	NoMouse  bool     // tui --no-mouse
-	Privacy  int      // tui --privacy 0|1|2
 
 	Explain bool // check --explain
 }
@@ -790,15 +766,7 @@ func optionsFor(action string) ([]option, []string) {
 			flagOpt("--json", func(a *Args) *bool { return &a.JSON }))
 	case "report":
 		opts = append(opts,
-			option{name: "--days", set: func(a *Args, v string) error {
-				x, err := parseFloatArg(v)
-				if err != nil {
-					return err
-				}
-				a.Days = x
-				a.DaysSet = true
-				return nil
-			}},
+			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
 			choiceOpt("--by", []string{"label", "as", "repo"}, func(a *Args) *string { return &a.By }),
 			valueOpt("--top", parseIntArg, func(a *Args) *int { return &a.Top }),
 			flagOpt("--bedside", func(a *Args) *bool { return &a.Bedside }),
@@ -808,15 +776,7 @@ func optionsFor(action string) ([]option, []string) {
 	case "jobs":
 		opts = append(opts,
 			ptrOpt("--since", parseDuration, func(a *Args) **float64 { return &a.Since }),
-			option{name: "--days", set: func(a *Args, v string) error {
-				x, err := parseFloatArg(v)
-				if err != nil {
-					return err
-				}
-				a.Days = x
-				a.DaysSet = true
-				return nil
-			}},
+			valueOpt("--days", parseFloatArg, func(a *Args) *float64 { return &a.Days }),
 			option{name: "--by", set: func(a *Args, v string) error {
 				choices := []string{"label", "as", "repo"}
 				if !contains(choices, v) {
@@ -2533,39 +2493,49 @@ func formatHistoryTelemetryParts(e map[string]any) []string {
 	return parts
 }
 
+func runBedsideCompare(cmd string, a *Args, cfg *ElasticConfig, since float64, records []map[string]any, windowKey string, windowVal any) error {
+	bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+	ds, err := readBedsideJobs(bdir, since)
+	if err != nil {
+		return fail("agent-coord %s --bedside-compare: %v", cmd, err)
+	}
+	cmpRows := compareBedsideJobs(records, ds, a.By)
+	if a.Top > 0 && len(cmpRows) > a.Top {
+		cmpRows = cmpRows[:a.Top]
+	}
+	if a.JSON {
+		out("%s", marshalIndent(map[string]any{windowKey: windowVal, "by": a.By, "bedside": ds, "rows": cmpRows}))
+		return nil
+	}
+	printBedsideJobsCompare(ds, cmpRows, a.By)
+	return nil
+}
+
+func maybeMergeBedside(cmd string, a *Args, cfg *ElasticConfig, since float64, records []map[string]any) ([]map[string]any, *BedsideJobsDataset, int, int, error) {
+	if !a.Bedside && a.BedsideDir == "" {
+		return records, nil, 0, 0, nil
+	}
+	bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
+	ds, err := readBedsideJobs(bdir, since)
+	if err != nil {
+		return nil, nil, 0, 0, fail("agent-coord %s --bedside: %v", cmd, err)
+	}
+	merged, added, enriched := mergeBedsideJobs(records, ds)
+	return merged, ds, added, enriched, nil
+}
+
 func cmdReport(a *Args) error {
 	since := nowFn() - a.Days*86400
 	records := loadCoordJobRecords(since)
 	cfg := loadConfig(ConfigFile)
 
 	if a.BedsideCompare {
-		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
-		ds, err := readBedsideJobs(bdir, since)
-		if err != nil {
-			return fail("agent-coord report --bedside-compare: %v", err)
-		}
-		cmpRows := compareBedsideJobs(records, ds, a.By)
-		if a.Top > 0 && len(cmpRows) > a.Top {
-			cmpRows = cmpRows[:a.Top]
-		}
-		if a.JSON {
-			out("%s", marshalIndent(map[string]any{"days": a.Days, "by": a.By, "bedside": ds, "rows": cmpRows}))
-			return nil
-		}
-		printBedsideJobsCompare(ds, cmpRows, a.By)
-		return nil
+		return runBedsideCompare("report", a, cfg, since, records, "days", a.Days)
 	}
 
-	var bedsideDS *BedsideJobsDataset
-	var bedsideAdded, bedsideEnriched int
-	if a.Bedside || a.BedsideDir != "" {
-		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
-		ds, err := readBedsideJobs(bdir, since)
-		if err != nil {
-			return fail("agent-coord report --bedside: %v", err)
-		}
-		bedsideDS = ds
-		records, bedsideAdded, bedsideEnriched = mergeBedsideJobs(records, ds)
+	records, bedsideDS, bedsideAdded, bedsideEnriched, err := maybeMergeBedside("report", a, cfg, since, records)
+	if err != nil {
+		return err
 	}
 
 	rows := summarizeJobs(records, a.By)
@@ -2693,33 +2663,12 @@ func cmdJobs(a *Args) error {
 	cfg := loadConfig(ConfigFile)
 
 	if a.BedsideCompare {
-		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
-		ds, err := readBedsideJobs(bdir, since)
-		if err != nil {
-			return fail("agent-coord jobs --bedside-compare: %v", err)
-		}
-		cmpRows := compareBedsideJobs(records, ds, a.By)
-		if a.Top > 0 && len(cmpRows) > a.Top {
-			cmpRows = cmpRows[:a.Top]
-		}
-		if a.JSON {
-			out("%s", marshalIndent(map[string]any{"since_seconds": sinceSec, "by": a.By, "bedside": ds, "rows": cmpRows}))
-			return nil
-		}
-		printBedsideJobsCompare(ds, cmpRows, a.By)
-		return nil
+		return runBedsideCompare("jobs", a, cfg, since, records, "since_seconds", sinceSec)
 	}
 
-	var bedsideDS *BedsideJobsDataset
-	var bedsideAdded, bedsideEnriched int
-	if a.Bedside || a.BedsideDir != "" {
-		bdir := defaultBedsideJobsDir(firstNonEmpty(a.BedsideDir, cfg.BedsideDir))
-		ds, err := readBedsideJobs(bdir, since)
-		if err != nil {
-			return fail("agent-coord jobs --bedside: %v", err)
-		}
-		bedsideDS = ds
-		records, bedsideAdded, bedsideEnriched = mergeBedsideJobs(records, ds)
+	records, bedsideDS, bedsideAdded, bedsideEnriched, err := maybeMergeBedside("jobs", a, cfg, since, records)
+	if err != nil {
+		return err
 	}
 
 	// Optional Protocol 4 history overlay for a specific completed job window.

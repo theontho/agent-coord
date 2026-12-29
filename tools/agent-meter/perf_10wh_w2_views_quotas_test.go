@@ -207,10 +207,10 @@ func Test10WHW2_StatusTickPreservesViewCachesAndInvalidatesOnChange(t *testing.T
 		t.Fatalf("SessionView did not switch to spend metric:\n%s", spendFrame)
 	}
 	sm.sessionViewState.Metric = "tokens"
-	sm.sessionViewState.FilterMode = "oom"
-	oomFrame := stripANSI(sm.renderFrame(sw, sh, true))
-	if oomFrame == updFrame {
-		t.Fatalf("SessionView FilterMode=oom returned stale frame")
+	sm.sessionViewState.FilterMode = "jobs"
+	jobsFrame := stripANSI(sm.renderFrame(sw, sh, true))
+	if jobsFrame == updFrame {
+		t.Fatalf("SessionView FilterMode=jobs returned stale frame")
 	}
 	resizedFrame := stripANSI(sm.renderFrame(sw+20, sh, true))
 	if lines := strings.Split(resizedFrame, "\n"); len(lines) == 0 || tuiVisibleWidth(lines[0]) != sw+20 {
@@ -657,7 +657,7 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
 			ctx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
 			defer cancel()
-			return defaultOpenRouterHTTPDo(req.Clone(ctx))
+			return authHTTPDo256K(req.Clone(ctx))
 		}
 		t.Cleanup(func() {
 			openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo = savedKey, savedCreds, savedDo
@@ -695,7 +695,7 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		savedKey, savedCreds, savedDo := openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo
 		openRouterKeyEndpoint = srv.URL + "/api/v1/key"
 		openRouterCreditsURL = srv.URL + "/api/v1/credits"
-		quotaOpenRouterHTTPDo = defaultOpenRouterHTTPDo
+		quotaOpenRouterHTTPDo = authHTTPDo256K
 		t.Cleanup(func() {
 			openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo = savedKey, savedCreds, savedDo
 		})
@@ -728,7 +728,7 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
 			ctx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
 			defer cancel()
-			return defaultOpenRouterHTTPDo(req.Clone(ctx))
+			return authHTTPDo256K(req.Clone(ctx))
 		}
 		t.Cleanup(func() {
 			openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo = savedKey, savedCreds, savedDo
@@ -767,7 +767,7 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		quotaOpenCodeGoHTTPDo = func(req *http.Request) (int, []byte, error) {
 			ctx, cancel := context.WithTimeout(req.Context(), attemptTimeout)
 			defer cancel()
-			return defaultOpenCodeGoHTTPDo(req.Clone(ctx))
+			return authHTTPDo256K(req.Clone(ctx))
 		}
 		t.Cleanup(func() {
 			openCodeGoKeyEndpoint, openCodeGoOAuthEndpoint, quotaOpenCodeGoHTTPDo = savedKey, savedOAuth, savedDo
@@ -806,7 +806,7 @@ func Test10WHW2_QuotaProbes_TimeoutAbortsAndAuthFallsBack(t *testing.T) {
 		savedKey, savedOAuth, savedDo := openCodeGoKeyEndpoint, openCodeGoOAuthEndpoint, quotaOpenCodeGoHTTPDo
 		openCodeGoKeyEndpoint = srv.URL + "/inference/go/v1/usage"
 		openCodeGoOAuthEndpoint = srv.URL + "/zen/go/v1/usage"
-		quotaOpenCodeGoHTTPDo = defaultOpenCodeGoHTTPDo
+		quotaOpenCodeGoHTTPDo = authHTTPDo256K
 		t.Cleanup(func() {
 			openCodeGoKeyEndpoint, openCodeGoOAuthEndpoint, quotaOpenCodeGoHTTPDo = savedKey, savedOAuth, savedDo
 		})

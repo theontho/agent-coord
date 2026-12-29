@@ -110,7 +110,7 @@ func TestTuiProjectsLinkedSessionsForSelectedAgent(t *testing.T) {
 // the scan that --dump itself does.
 func TestTuiDumpRegroupsFreshUsage(t *testing.T) {
 	setConst(t, &nowFn, func() float64 { return storeTestNow })
-	setConst(t, &callFn, func(map[string]any, string, float64, bool) (map[string]any, error) {
+	setConst(t, &callFn, func(map[string]any, string, float64) (map[string]any, error) {
 		return nil, errors.New("no service")
 	})
 	for keys, row := range map[string]string{"": "claude ", "v": "anthropic ", "vv": "claude-sonnet-4-5 "} {

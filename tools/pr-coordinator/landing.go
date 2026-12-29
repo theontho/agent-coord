@@ -625,7 +625,9 @@ func landingStackAction(ctx context.Context, stack *Stack) (action, method strin
 	}
 	// The repository's settings, by GitHub's names.
 	var allowed map[string]any
-	_ = json.Unmarshal(raw, &allowed)
+	if err := json.Unmarshal(raw, &allowed); err != nil {
+		return "", "", err
+	}
 	methods := []string{P.Cfg.Landing.StackMergeMethod}
 	if methods[0] == "" {
 		preference := ""

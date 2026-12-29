@@ -199,7 +199,6 @@ func ResampleSeries(samples []float64, targetLen int) []float64 {
 		return out
 	}
 	if n > targetLen {
-		// Peak-preserving bucketed downsample.
 		for i := 0; i < targetLen; i++ {
 			start := i * n / targetLen
 			end := (i + 1) * n / targetLen
@@ -224,14 +223,6 @@ func ResampleSeries(samples []float64, targetLen int) []float64 {
 			if hasVal {
 				out[i] = peak
 			}
-		}
-		return out
-	}
-	// Upsampling (n < targetLen, n >= 2).
-	if targetLen == 1 {
-		v := samples[0]
-		if !math.IsNaN(v) {
-			out[0] = v
 		}
 		return out
 	}

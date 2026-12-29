@@ -234,7 +234,17 @@ func TestParseJSONFilteredMatchesStdlibAndSkipsHugeFields(t *testing.T) {
 		t.Fatal("test fixture sample is not valid JSON")
 	}
 
-	v, ok := parseJSONFiltered([]byte(sample), keepClaudeJSON)
+	keepFilter := func(depth int, key []byte) bool {
+		if depth == 0 {
+			switch string(key) {
+			case "type", "sessionId", "cwd", "message":
+				return true
+			}
+			return false
+		}
+		return depth != 1 || string(key) == "id" || string(key) == "model" || string(key) == "usage"
+	}
+	v, ok := parseJSONFiltered([]byte(sample), keepFilter)
 	if !ok {
 		t.Fatal("parseJSONFiltered returned !ok")
 	}

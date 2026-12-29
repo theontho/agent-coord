@@ -383,7 +383,7 @@ func (c *Coordinator) relievePressure() bool {
 		*st = pressureState{}
 		changed := false
 		for _, x := range c.State.Leases {
-			if x.Frozen != nil {
+			if x.Frozen != nil && !c.thawing[x.ID] {
 				why := "pressure pausing is off"
 				if c.pressure == nil {
 					why = "no pressure reading"
@@ -430,7 +430,7 @@ func (c *Coordinator) relievePressure() bool {
 		}
 		var first *Lease
 		for _, x := range c.State.Leases {
-			if x.Frozen != nil && (first == nil || *x.Granted < *first.Granted) {
+			if x.Frozen != nil && !c.thawing[x.ID] && (first == nil || *x.Granted < *first.Granted) {
 				first = x
 			}
 		}
@@ -531,7 +531,7 @@ func (c *Coordinator) freezeLease(x *Lease, resource, reason string) {
 	} else {
 		x.FrozenHow = "unit " + target
 		id := x.ID
-		c.unitOp(func() bool { return c.freeze(target, true) }, func(ok bool) {
+		c.unitOp(target, func() bool { return c.freeze(target, true) }, func(ok bool) {
 			if ok {
 				return
 			}
@@ -561,24 +561,25 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 	if !tell {
 		reason = "the lease ended"
 	}
-	paused := c.now() - *x.Frozen
-	at, resource, how, pids := *x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs
-	x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs = nil, "", "", nil
-	resumed := func() {
-		c.log("thawed", x, map[string]any{"reason": reason, "paused": round(paused, 1)})
+	at, how, pids := *x.Frozen, x.FrozenHow, x.FrozenPIDs
+	id := x.ID
+	resumed := func(y *Lease) {
+		paused := c.now() - at
+		c.log("thawed", y, map[string]any{"reason": reason, "paused": round(paused, 1)})
 		if tell {
-			c.post("agent-coord", x.Agent, fmt.Sprintf("%s (%s) resumed after %.0f s paused: %s.",
-				x.ID, x.Label, paused, reason))
+			c.post("agent-coord", y.Agent, fmt.Sprintf("%s (%s) resumed after %.0f s paused: %s.",
+				y.ID, y.Label, paused, reason))
 		}
 	}
 	unit, isUnit := strings.CutPrefix(how, "unit ")
 	if !isUnit || c.freeze == nil {
+		x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs = nil, "", "", nil
 		if c.signalSeq == nil {
 			c.signalSeq = map[string]uint64{}
 		}
 		c.signalSeq[x.ID]++
 		if !tell {
-			resumed()
+			resumed(x)
 		}
 		signalFn := c.signalProcess
 		contSig := sigCont
@@ -591,7 +592,11 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 			},
 			onLock: func() func() {
 				if tell {
-					resumed()
+					y := c.heldLease(id)
+					if y == nil {
+						y = x
+					}
+					resumed(y)
 					if async {
 						c.save()
 					}
@@ -602,21 +607,37 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 		return
 	}
 	if !tell {
-		resumed() // before the lease's "ended"
+		x.Frozen, x.FrozenFor, x.FrozenHow, x.FrozenPIDs = nil, "", "", nil
+		resumed(x) // before the lease's "ended"
+		c.unitOp(unit, func() bool { return c.freeze(unit, false) }, func(ok bool) {
+			if !ok {
+				c.stderr("agent-coord: could not thaw %s", unit)
+			}
+		})
+		return
 	}
-	c.unitOp(func() bool { return c.freeze(unit, false) }, func(ok bool) {
+	if c.thawing[id] {
+		return
+	}
+	if c.thawing == nil {
+		c.thawing = map[string]bool{}
+	}
+	c.thawing[id] = true
+	c.unitOp(unit, func() bool { return c.freeze(unit, false) }, func(ok bool) {
+		delete(c.thawing, id)
+		y := c.heldLease(id)
 		if ok {
-			delete(c.thawFailed, x.ID)
-			if tell {
-				resumed()
+			delete(c.thawFailed, id)
+			if y != nil && y.Frozen != nil {
+				y.Frozen, y.FrozenFor, y.FrozenHow, y.FrozenPIDs = nil, "", "", nil
+				resumed(y)
 				c.save()
 			}
 			return
 		}
 		c.stderr("agent-coord: could not thaw %s", unit)
-		if y := c.heldLease(x.ID); y == x && y.Frozen == nil && tell {
+		if y != nil && y.Frozen != nil {
 			// Still paused: say so, and let relievePressure try again.
-			y.Frozen, y.FrozenFor, y.FrozenHow = ptr(at), resource, how
 			c.thawFailed[y.ID]++
 			c.save()
 		}
@@ -626,6 +647,7 @@ func (c *Coordinator) thaw(x *Lease, reason string) {
 // thawAll resumes every paused lease as the service stops, with nothing left
 // to do it later. One that fails stays recorded as paused for the next start.
 func (c *Coordinator) thawAll() {
+	c.unitWG.Wait()
 	c.mu.Lock()
 	for _, x := range c.State.Leases {
 		if x.Frozen != nil {
@@ -726,20 +748,60 @@ func (c *Coordinator) runSignalQueue(id string, q *signalLeaseQueue) {
 	}
 }
 
-// unitOp runs a systemctl call: on its own goroutine for the service (never
-// under the lock), then done with the lock held; inline in tests.
-func (c *Coordinator) unitOp(call func() bool, done func(ok bool)) {
+type unitTask struct {
+	call func() bool
+	done func(ok bool)
+}
+
+// unitOp runs a systemctl call: serialized per unit on its own goroutine for
+// the service (never under the lock), then done with the lock held; inline in tests.
+func (c *Coordinator) unitOp(unit string, call func() bool, done func(ok bool)) {
 	if !c.resizeAsync {
 		done(call())
+		return
+	}
+	if c.unitQueues == nil {
+		c.unitQueues = map[string][]unitTask{}
+	}
+	c.unitQueues[unit] = append(c.unitQueues[unit], unitTask{call: call, done: done})
+	if len(c.unitQueues[unit]) > 1 {
 		return
 	}
 	c.unitWG.Add(1)
 	go func() {
 		defer c.unitWG.Done()
-		ok := call()
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		done(ok)
+		for {
+			c.mu.Lock()
+			q := c.unitQueues[unit]
+			if len(q) == 0 {
+				delete(c.unitQueues, unit)
+				c.mu.Unlock()
+				return
+			}
+			job := q[0]
+			c.mu.Unlock()
+
+			ok := false
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						c.stderr("agent-coord: unit op %s failed: %v", unit, r)
+					}
+				}()
+				ok = job.call()
+			}()
+
+			c.mu.Lock()
+			job.done(ok)
+			q = c.unitQueues[unit]
+			if len(q) <= 1 {
+				delete(c.unitQueues, unit)
+				c.mu.Unlock()
+				return
+			}
+			c.unitQueues[unit] = q[1:]
+			c.mu.Unlock()
+		}
 	}()
 }
 

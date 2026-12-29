@@ -1,4 +1,4 @@
-import sys,json,collections,statistics as st,math
+import json,collections,statistics as st
 import os
 D=os.environ.get('AC_AUDIT_DATA','data')  # one folder per host: mac, big, small
 G=2**30
@@ -41,7 +41,7 @@ for h,(C,M) in HOSTS.items():
     by=collections.defaultdict(list)
     for p,d in P:
         if d.get('x')==0: by[d['lb']].append((p,d['r'],cpu(d)))
-    lo=[];hi=[];n=0
+    lo=[];n=0
     for lb,v in by.items():
         if len(v)<10:continue
         v.sort(); k=len(v)//3

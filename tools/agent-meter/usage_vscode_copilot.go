@@ -15,11 +15,6 @@ package meter
 // event-sourced `.jsonl` patch logs (kind 0 snapshot, kind 1 set, kind 2 splice,
 // kind 3 delete). Tracks counted request IDs per file in TrackedFile.Ctx.LastIDs
 // so growing or compacted session files are never double-counted.
-//
-// Wiring into UsageTracker.Scan / CLI (2-3 lines outside this file):
-//   1. usage_parse.go: append "vscode-copilot" to AgentKinds
-//   2. usage.go:       call u.scanVSCodeCopilotLocked(cutoff) inside UsageTracker.Scan
-//   3. cli.go:         (optional) mention vscode-copilot in usage command help text
 
 import (
 	"bytes"

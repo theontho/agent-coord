@@ -1,15 +1,13 @@
 package meter
 
-// Read-only loader, merger, and comparator for bedside's per-job summary files
+// Read-only loader and merger for bedside's per-job summary files
 // (~/.local/state/bedside/jobs/YYYY-MM.jsonl, docs/FORMAT.md "Job files").
 //
 // Mirrors usage_bedside.go:
 //   - readBedsideJobs parses bedside's monthly job summary JSONL files;
 //   - mergeBedsideJobs overlays bedside records onto agent-coord's job history
 //     without double-counting (deduping by lease ID, enriching missing power /
-//     GPU / IO / PSI fields on overlapping records);
-//   - compareBedsideJobs compares agent-coord and bedside job summaries side by
-//     side per group (label, as, repo).
+//     GPU / IO / PSI fields on overlapping records).
 
 import (
 	"bufio"
@@ -88,23 +86,6 @@ type BedsideJobsDataset struct {
 	TotalWh    float64            `json:"total_wh"`
 	TotalCPUWh float64            `json:"total_cpu_wh"`
 	TotalGPUWh float64            `json:"total_gpu_wh"`
-}
-
-// BedsideJobCompareRow compares agent-coord and bedside job history for one group.
-type BedsideJobCompareRow struct {
-	Group           string   `json:"group"`
-	CoordJobs       int      `json:"coord_jobs"`
-	BedsideJobs     int      `json:"bedside_jobs"`
-	OverlapJobs     int      `json:"overlap_jobs"`
-	CoordRunS       float64  `json:"coord_run_s"`
-	BedsideRunS     float64  `json:"bedside_run_s"`
-	CoordWh         float64  `json:"coord_wh"`
-	BedsideWh       float64  `json:"bedside_wh"`
-	CoordMemPeak    int64    `json:"coord_mem_peak,omitempty"`
-	BedsideMemPeak  int64    `json:"bedside_mem_peak,omitempty"`
-	CoordVRAMPeak   int64    `json:"coord_vram_peak,omitempty"`
-	BedsideVRAMPeak int64    `json:"bedside_vram_peak,omitempty"`
-	DeltaWhPct      *float64 `json:"delta_wh_pct,omitempty"`
 }
 
 func defaultBedsideJobsDir(override string) string {

@@ -340,7 +340,7 @@ func TestOpenCodeGoQuotaHTTPErrorsAndEndpoints(t *testing.T) {
 		}))
 		defer srv.Close()
 		openCodeGoKeyEndpoint = srv.URL + "/inference/go/v1/usage"
-		quotaOpenCodeGoHTTPDo = defaultOpenCodeGoHTTPDo
+		quotaOpenCodeGoHTTPDo = authHTTPDo256K
 		q := fetchOpenCodeGoQuota("opencode-go", nil, now)
 		assertEq(t, q.Status, "ok")
 		assertEq(t, gotAuth, "Bearer test-key")

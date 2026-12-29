@@ -38,17 +38,10 @@ func (c *Coordinator) ruleHolder(x *Lease) RuleHolder {
 		Until: round(c.holderEnd(x, c.now()), 1)}
 }
 
-// explainSmall is why()'s "small" request (it may borrow idle exclusive
-// locks and pass an idle --exclusive holder).
-func explainSmall(req *Lease) bool {
-	return req.Cores <= SmallCores && req.Mem <= SmallMem && !req.Exclusive &&
-		len(req.Locks) == 0 && req.Headroom == 0 && len(req.Disk) == 0
-}
-
 // borrowable is the idle --exclusive-lock leases a small request may run beside.
 func (c *Coordinator) borrowable(req *Lease) map[string]bool {
 	borrow := map[string]bool{}
-	if !explainSmall(req) {
+	if !c.isSmall(req) {
 		return borrow
 	}
 	now := c.now()
@@ -145,7 +138,7 @@ func (c *Coordinator) exclusiveRule(req *Lease) Rule {
 	now := c.now()
 	for _, holder := range c.State.Leases {
 		if holder.Exclusive {
-			if !holder.ExclusiveMemory && explainSmall(req) && c.exclusiveIdle(holder, "machine", now) {
+			if !holder.ExclusiveMemory && c.isSmall(req) && c.exclusiveIdle(holder, "machine", now) {
 				return Rule{Rule: "exclusive", OK: true,
 					Detail: fmt.Sprintf("%s's exclusive lease %s is idle: small requests may run beside it", holder.Agent, holder.ID)}
 			}
@@ -194,6 +187,14 @@ func (c *Coordinator) coresRule(req *Lease) Rule {
 		return Rule{Rule: "cores", OK: true, Detail: "--io: does not wait for free cores"}
 	}
 	used, _ := c.usage(c.borrowable(req))
+	if req.Shared && !c.guaranteed() {
+		if reason := c.shareHold(req, used); reason != "" {
+			return Rule{Rule: "cores", OK: false, Detail: reason,
+				Holders: c.topHolders(func(x *Lease) float64 { return c.cpuClaim(x) })}
+		}
+		return Rule{Rule: "cores", OK: true,
+			Detail: fmt.Sprintf("shared: %.1f of %s cores busy", used, g(cores))}
+	}
 	need, limit := c.cpuNeed(req), c.cpuLimit(req)
 	detail := fmt.Sprintf("need %s", g(round(need, 2)))
 	if need < c.cpuClaim(req) {

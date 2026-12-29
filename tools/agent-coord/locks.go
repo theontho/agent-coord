@@ -206,12 +206,6 @@ func (c *Coordinator) pruneCooling(now float64) bool {
 	return changed
 }
 
-// lockBusy says why a slot of name can't be taken by lease leaseID ("" if
-// it can).
-func (c *Coordinator) lockBusy(name, leaseID string) string {
-	return c.lockShort(name, leaseID, 1)
-}
-
 // genText is "gpu:42,vm:7" (AGENT_COORD_LOCK_GEN) for name -> generation.
 func genText(gens map[string]any) string {
 	parts := []string{}

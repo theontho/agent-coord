@@ -276,7 +276,7 @@ func TestBuildSessionTreeItems_UnlimitedFilterAndSort(t *testing.T) {
 	baseTS := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC).Unix()
 	sess := makeRichTestSession(baseTS, 110, 35)
 
-	allCost := BuildSessionTreeItems(sess, "all", "cost")
+	allCost := BuildSessionTreeItemsWithCollapse(sess, "all", "cost", nil)
 	if len(allCost) != 145 {
 		t.Fatalf("expected ALL 145 items (110 subs + 35 jobs), never truncated; got %d", len(allCost))
 	}
@@ -285,7 +285,7 @@ func TestBuildSessionTreeItems_UnlimitedFilterAndSort(t *testing.T) {
 		t.Fatalf("expected highest-cost subagent first, got %+v", allCost[0])
 	}
 
-	onlySubs := BuildSessionTreeItems(sess, "subagents", "tokens")
+	onlySubs := BuildSessionTreeItemsWithCollapse(sess, "subagents", "tokens", nil)
 	if len(onlySubs) != 110 {
 		t.Fatalf("expected 110 subagents, got %d", len(onlySubs))
 	}
@@ -295,7 +295,7 @@ func TestBuildSessionTreeItems_UnlimitedFilterAndSort(t *testing.T) {
 		}
 	}
 
-	onlyJobs := BuildSessionTreeItems(sess, "jobs", "recent")
+	onlyJobs := BuildSessionTreeItemsWithCollapse(sess, "jobs", "recent", nil)
 	if len(onlyJobs) != 35 {
 		t.Fatalf("expected 35 coord jobs, got %d", len(onlyJobs))
 	}

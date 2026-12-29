@@ -702,33 +702,12 @@ func saveProviderStatusCache(cacheFile string, rep ProviderStatusReport) {
 	if cacheFile == "" {
 		return
 	}
-	dir := filepath.Dir(cacheFile)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return
-	}
 	data, err := json.MarshalIndent(rep, "", "  ")
 	if err != nil {
 		return
 	}
 	data = append(data, '\n')
-
-	tmpFile, err := os.CreateTemp(dir, ".provider_status.*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmpFile.Name()
-	if _, err := tmpFile.Write(data); err != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmpFile.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, cacheFile); err != nil {
-		_ = os.Remove(tmpPath)
-	}
+	_ = atomicWriteFile(cacheFile, data, 0o600)
 }
 
 func normalizeProviderList(providers []string) []string {

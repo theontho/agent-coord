@@ -184,37 +184,11 @@ func detectFSInfoAt(path string) (mount, fsType, source, superOpts, mountRoot st
 		}
 		cur = filepath.Dir(cur)
 	}
-	var bestMount, bestFS, bestSrc, bestOpts, bestRoot string
-	bestLen := -1
-	for _, line := range strings.Split(string(data), "\n") {
-		left, right, found := strings.Cut(line, " - ")
-		if !found {
-			continue
-		}
-		lf := strings.Fields(left)
-		rf := strings.Fields(right)
-		if len(lf) < 5 || len(rf) < 2 {
-			continue
-		}
-		point := filepath.Clean(strings.ReplaceAll(lf[4], `\040`, " "))
-		prefix := point
-		sep := string(filepath.Separator)
-		if !strings.HasSuffix(prefix, sep) {
-			prefix += sep
-		}
-		if cur == point || strings.HasPrefix(cur, prefix) {
-			if len(point) > bestLen {
-				bestLen = len(point)
-				bestMount, bestFS, bestSrc, bestRoot = point, rf[0], rf[1], lf[3]
-				if len(rf) >= 3 {
-					bestOpts = rf[2]
-				} else {
-					bestOpts = ""
-				}
-			}
-		}
+	entry, ok := mountEntryFor(cur, parseMountInfo(string(data)))
+	if !ok {
+		return "", "", "", "", "", false
 	}
-	return bestMount, bestFS, bestSrc, bestOpts, bestRoot, bestLen >= 0
+	return filepath.Clean(entry.point), entry.fsType, entry.source, entry.superOpts, entry.root, true
 }
 
 // safePoolRoot rejects dangerous pool root paths so emptying a slot can never
@@ -884,14 +858,20 @@ func (c *Coordinator) sweepDiskSlots() bool {
 // hold a huge tree, so it is emptied without the lock, and in the service on
 // a goroutine of its own, one at a time.
 func (c *Coordinator) cleanDiskSlots() {
-	c.slotsToClean.Store(false)
 	if !c.cleaningSlots.CompareAndSwap(false, true) {
 		return
 	}
+	c.slotsToClean.Store(false)
 	work := func() {
-		defer c.cleaningSlots.Store(false)
+		defer func() {
+			c.cleaningSlots.Store(false)
+			if c.slotsToClean.Load() {
+				c.cleanDiskSlots()
+			}
+		}()
 		for {
 			c.mu.Lock()
+			c.slotsToClean.Store(false)
 			name, path := "", ""
 			if pool := c.State.DiskPool; pool != nil {
 				for _, s := range pool.Slots {

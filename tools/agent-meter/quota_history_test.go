@@ -893,3 +893,61 @@ func TestQuotaHistoryMultiAccountIsolationStaleReplayAndFileLock(t *testing.T) {
 		t.Fatalf("expected sidecar lock file cleaned up after PruneQuotaHistory, err=%v", err)
 	}
 }
+
+func TestAcquireQuotaHistoryFileLockNoStaleTOCTOU(t *testing.T) {
+	tmp := t.TempDir()
+	histPath := quotaHistoryPath(tmp)
+	lockPath := histPath + ".lock"
+
+	unlockA, err := acquireQuotaHistoryFileLock(histPath)
+	if err != nil {
+		t.Fatalf("acquire A: %v", err)
+	}
+	// Backdate A's active lock file beyond 30s to simulate the old stale-mtime TOCTOU trigger.
+	stale := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(lockPath, stale, stale); err != nil {
+		unlockA()
+		t.Fatalf("chtimes active lock: %v", err)
+	}
+
+	bAcquired := make(chan func(), 1)
+	bErr := make(chan error, 1)
+	go func() {
+		u, err := acquireQuotaHistoryFileLock(histPath)
+		if err != nil {
+			bErr <- err
+			return
+		}
+		bAcquired <- u
+	}()
+
+	// B must NOT steal or delete A's active lock even though its ModTime looks >30s stale.
+	select {
+	case u := <-bAcquired:
+		u()
+		unlockA()
+		t.Fatalf("B acquired lock concurrently while A still held it")
+	case err := <-bErr:
+		unlockA()
+		t.Fatalf("B errored unexpectedly: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if _, err := os.Stat(lockPath); err != nil {
+		unlockA()
+		t.Fatalf("B deleted A's active lock file: %v", err)
+	}
+
+	unlockA()
+
+	select {
+	case unlockB := <-bAcquired:
+		unlockB()
+	case err := <-bErr:
+		t.Fatalf("B failed after A unlocked: %v", err)
+	case <-time.After(time.Second):
+		t.Fatalf("B timed out waiting for A to unlock")
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected lock file cleaned up after B unlocked, err=%v", err)
+	}
+}

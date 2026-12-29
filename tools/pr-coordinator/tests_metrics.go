@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -189,8 +190,6 @@ func parseTimestamp(s string) (time.Time, error) {
 // round2 rounds to two decimals, as the snapshot reports hours and minutes.
 func round2(x float64) float64 { return roundTo(x, 2) }
 
-func roundedPtr(x float64) *float64 { return &x }
-
 // total adds a counter's values.
 func total(m map[string]int) int {
 	t := 0
@@ -227,7 +226,7 @@ func sourceChanges(ctx context.Context, files []string) (map[string]string, erro
 				if !ok {
 					continue
 				}
-				dir, name := parentDir(rel), pathStem(rel)
+				dir, name := path.Dir(rel), pathStem(rel)
 				if dir != "." && dir != "" {
 					name = strings.ReplaceAll(dir, "/", ".") + "." + name
 				}
@@ -733,11 +732,11 @@ func (ja *jobsAccumulator) finish(ctx context.Context, fetchAnnotations bool) ([
 			row.Why = ja.tp.jobPurpose(k.workflow, k.name)
 		}
 		if len(f.wall) > 0 {
-			row.Wall = roundedPtr(round2(medianInPlace(f.wall)))
+			row.Wall = ptr(round2(medianInPlace(f.wall)))
 		}
 		if len(f.runner) > 0 {
 			row.Hours = round2(sumFloats(f.runner) / 60)
-			row.Minutes = roundedPtr(round2(medianInPlace(f.runner)))
+			row.Minutes = ptr(round2(medianInPlace(f.runner)))
 		}
 		row.Allocated = len(f.runner)
 		row.PerDay = round2(float64(len(f.runner)) / activityDays)
@@ -1644,7 +1643,7 @@ func localJobs(sources []reportSource) []checkFamily {
 			row.Signals["unknown"] = failures
 		}
 		if len(times) > 0 {
-			row.Wall = roundedPtr(round2(medianInPlace(times)))
+			row.Wall = ptr(round2(medianInPlace(times)))
 			row.Minutes = row.Wall
 			row.Hours = round2(sumFloats(times) / 60)
 		}

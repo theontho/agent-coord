@@ -1247,7 +1247,7 @@ func trainMainConclusions(ctx context.Context, tip string, names []string, stop 
 			}
 			for _, page := range res.pages {
 				for _, run := range page.CheckRuns {
-					if _, seen := found[run.Name]; !seen && run.Status == "completed" && slicesContains(names, run.Name) {
+					if _, seen := found[run.Name]; !seen && run.Status == "completed" && slices.Contains(names, run.Name) {
 						found[run.Name] = run.Conclusion
 					}
 				}
@@ -1258,15 +1258,6 @@ func trainMainConclusions(ctx context.Context, tip string, names []string, stop 
 		}
 	}
 	return found, nil
-}
-
-func slicesContains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 // trainFixedOnMain returns the failing checks (sorted) that main already

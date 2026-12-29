@@ -1090,7 +1090,7 @@ func cmdUsageRollup(a *Args) error {
 			haveRollup = true
 		}
 		if !haveRollup {
-			if resp, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 0, false); err == nil && resp["error"] == nil {
+			if resp, err := callFn(map[string]any{"op": "usage", "rollup": true}, "", 0); err == nil && resp["error"] == nil {
 				if raw, err := json.Marshal(resp); err == nil {
 					var r UsageRollup
 					if json.Unmarshal(raw, &r) == nil && r.Version == usageRollupVersion {

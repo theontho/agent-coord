@@ -20,12 +20,8 @@ type tuiColSpan struct {
 }
 
 type tuiLayout struct {
-	lastWidth        int
-	lastHeight       int
 	tabRow           int // 1-based screen row of the tab header bar
 	tabZones         [tuiTabCount]tuiColSpan
-	bodyTopRow       int // 1-based inclusive top row of scrollable body
-	bodyBotRow       int // 1-based inclusive bottom row of scrollable body
 	listTab          tuiTab
 	listStartRow     int // 1-based screen row of the first visible selectable item
 	listStartIdx     int // model index of the first visible item (scroll offset)
@@ -485,20 +481,22 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 		}
 	}
 
-	applyRegex := func(cur string, curPos int, re *regexp.Regexp, repl func(string) string) (string, int) {
-		locs := re.FindAllStringIndex(cur, -1)
-		if len(locs) == 0 {
-			return cur, curPos
-		}
+	replaceSpans := func(cur string, curPos int, next func(from int) (start, end int, rep string, ok bool)) (string, int) {
 		var b strings.Builder
-		b.Grow(len(cur))
 		last := 0
 		newPos := curPos
 		posMapped := false
-		for _, loc := range locs {
-			start, end := loc[0], loc[1]
+		matched := false
+		for {
+			start, end, rep, ok := next(last)
+			if !ok {
+				break
+			}
+			if !matched {
+				b.Grow(len(cur))
+				matched = true
+			}
 			b.WriteString(cur[last:start])
-			rep := repl(cur[start:end])
 			repStart := b.Len()
 			b.WriteString(rep)
 			if !posMapped && curPos <= end {
@@ -511,11 +509,30 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 			}
 			last = end
 		}
+		if !matched {
+			return cur, curPos
+		}
 		b.WriteString(cur[last:])
 		if !posMapped {
 			newPos = b.Len() - (len(cur) - curPos)
 		}
 		return b.String(), newPos
+	}
+
+	applyRegex := func(cur string, curPos int, re *regexp.Regexp, repl func(string) string) (string, int) {
+		locs := re.FindAllStringIndex(cur, -1)
+		if len(locs) == 0 {
+			return cur, curPos
+		}
+		idx := 0
+		return replaceSpans(cur, curPos, func(int) (int, int, string, bool) {
+			if idx >= len(locs) {
+				return 0, 0, "", false
+			}
+			loc := locs[idx]
+			idx++
+			return loc[0], loc[1], repl(cur[loc[0]:loc[1]]), true
+		})
 	}
 
 	applySinglePassLiterals := func(cur string, curPos int, keys []string, m map[string]string) (string, int) {
@@ -528,51 +545,16 @@ func (r *tuiPrivacyRedactor) scrubTextWithCursor(s string, cursorRune int) (stri
 				byFirst[k[0]] = append(byFirst[k[0]], k)
 			}
 		}
-		var b strings.Builder
-		last := 0
-		newPos := curPos
-		posMapped := false
-		for i := 0; i < len(cur); {
-			cands := byFirst[cur[i]]
-			matchedKey := ""
-			for _, k := range cands {
-				if strings.HasPrefix(cur[i:], k) {
-					matchedKey = k
-					break
+		return replaceSpans(cur, curPos, func(from int) (int, int, string, bool) {
+			for i := from; i < len(cur); i++ {
+				for _, k := range byFirst[cur[i]] {
+					if strings.HasPrefix(cur[i:], k) {
+						return i, i + len(k), m[k], true
+					}
 				}
 			}
-			if matchedKey == "" {
-				i++
-				continue
-			}
-			if last == 0 {
-				b.Grow(len(cur))
-			}
-			start := i
-			end := i + len(matchedKey)
-			b.WriteString(cur[last:start])
-			rep := m[matchedKey]
-			repStart := b.Len()
-			b.WriteString(rep)
-			if !posMapped && curPos <= end {
-				if curPos <= start {
-					newPos = repStart - (start - curPos)
-				} else {
-					newPos = repStart + len(rep)
-				}
-				posMapped = true
-			}
-			last = end
-			i = end
-		}
-		if last == 0 {
-			return cur, curPos
-		}
-		b.WriteString(cur[last:])
-		if !posMapped {
-			newPos = b.Len() - (len(cur) - curPos)
-		}
-		return b.String(), newPos
+			return 0, 0, "", false
+		})
 	}
 
 	out := s

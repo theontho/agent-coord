@@ -435,7 +435,7 @@ func TestTuiPrivacyRedactionClosesAllLeakGaps(t *testing.T) {
 	}
 
 	for _, level := range []int{1, 2} {
-		red, _ := tuiRedactSnapshot(m.snap, level, "agent")
+		red, _ := tuiRedactSnapshotWithPeers(m.snap, level, "agent", nil)
 		inspected := strings.Join([]string{
 			red.statusErr,
 			red.bedsideErr,

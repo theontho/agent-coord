@@ -553,6 +553,7 @@ func graphCollect(ctx context.Context) error {
 			headSHAs = localSHAs
 		}
 	}
+	hasLocalRefs := len(headSHAs) > 0
 	// Prefer the worktree's unpushed resolution when it builds on the post-fetch pushed head.
 	var wtPRs []int
 	for _, n := range nums {
@@ -588,14 +589,24 @@ func graphCollect(ctx context.Context) error {
 	// Compute changed files per PR in parallel using a single 3-dot git diff.
 	baseRef := P.BaseRef()
 	prFiles := make([][]string, len(nums))
-	_ = parallel(len(nums), min(len(nums), graphWorkers()), func(i int) error {
+	if err := parallel(len(nums), min(len(nums), graphWorkers()), func(i int) error {
+		if hasLocalRefs && headSHAs[nums[i]] == "" {
+			return nil
+		}
 		ref := fmt.Sprintf("refs/coord/graph/%d", nums[i])
 		code, out := graphRun(ctx, graphG("diff", "--name-only", baseRef+"..."+ref))
-		if code == 0 && out != "" {
-			prFiles[i] = strings.Fields(out)
+		if code != 0 {
+			return fmt.Errorf("git diff --name-only %s failed (exit %d)", ref, code)
+		}
+		for _, f := range splitLines(out) {
+			if f != "" {
+				prFiles[i] = append(prFiles[i], f)
+			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
 	// Build inverted file index -> overlapping (a, b) pairs in deterministic sorted order.
 	byFile := map[string][]int{}
 	for idx, flist := range prFiles {

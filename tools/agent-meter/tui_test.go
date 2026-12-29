@@ -258,7 +258,7 @@ func TestTuiDumpCLI(t *testing.T) {
 	setConst(t, &ConfigFile, filepath.Join(root, "config.toml"))
 	savedCall := callFn
 	defer func() { callFn = savedCall }()
-	callFn = func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	callFn = func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		return map[string]any{
 			"capacity": map[string]any{"cores": 8.0, "mem": float64(32 * GiB)},
 			"free":     map[string]any{"cores": 6.0, "mem": float64(24 * GiB)},
@@ -327,55 +327,16 @@ func TestTuiDevBuildBar(t *testing.T) {
 	}
 }
 
-func TestDevBuildBarTextHelper(t *testing.T) {
+func TestDevBannerParseAndAgeFormatting(t *testing.T) {
 	savedTag, savedCommit, savedDev, savedBranch, savedTime := buildTag, buildCommit, buildDev, buildBranch, buildTime
 	defer func() {
 		buildTag, buildCommit, buildDev, buildBranch, buildTime = savedTag, savedCommit, savedDev, savedBranch, savedTime
 	}()
-
-	pst := time.FixedZone("PST", -8*3600)
-	now := time.Date(2026, 12, 15, 7, 30, 7, 0, time.UTC)
-
-	// Release tag disables dev bar.
 	buildTag, buildCommit, buildDev, buildBranch, buildTime = "agent-coord-abc123", "1234567890ab", "", "", ""
-	if isDevBuild() || devBuildBarText() != "" || devBuildBarSpec() != "" {
-		t.Fatalf("expected release build to suppress dev bar, got text=%q spec=%q", devBuildBarText(), devBuildBarSpec())
+	if isDevBuild() || devBuildBarSpec() != "" {
+		t.Fatalf("expected release build to suppress dev bar, got spec=%q", devBuildBarSpec())
 	}
 
-	// Explicit buildDev=true enables dev bar even when buildTag is populated.
-	buildDev = "true"
-	buildBranch = "main"
-	buildCommit = "fb6b09a12345"
-	buildTime = "2026-12-15T05:55:07Z"
-	if !isDevBuild() {
-		t.Fatal("expected buildDev=true to enable dev build")
-	}
-	if got, want := devBuildBarTextAt(now, pst, 0), "main - fb6b09a - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
-		t.Fatalf("devBuildBarTextAt(RFC3339) = %q, want %q", got, want)
-	}
-
-	// Legacy "YYYY-MM-DD HH:MM UTC" format converts to local time + age.
-	buildBranch = "feat/tui"
-	buildCommit = "1234567890ab"
-	buildTime = "2026-12-15 05:55 UTC"
-	if got, want := devBuildBarTextAt(now, pst, 0), "feat/tui - 1234567 - 2026-12-14 21:55 PST (1h35m ago)"; got != want {
-		t.Fatalf("devBuildBarTextAt(legacy UTC) = %q, want %q", got, want)
-	}
-
-	// Unparseable buildTime degrades gracefully (keeps raw string, no panic/bogus date).
-	buildTime = "not-a-timestamp"
-	if got, want := devBuildBarTextAt(now, pst, 0), "feat/tui - 1234567 - not-a-timestamp"; got != want {
-		t.Fatalf("devBuildBarTextAt(unparseable) = %q, want %q", got, want)
-	}
-
-	// Empty buildTime omits timestamp and age (no bogus zero date).
-	buildTime = ""
-	if got := devBuildBarTextAt(now, pst, 0); !strings.HasPrefix(got, "feat/tui - 1234567") || strings.Contains(got, "0001-01-01") {
-		t.Fatalf("devBuildBarTextAt(empty) = %q, unexpected output", got)
-	}
-}
-
-func TestDevBannerParseAndAgeFormatting(t *testing.T) {
 	pst := time.FixedZone("PST", -8*3600)
 	wantUTC := time.Date(2026, 12, 15, 5, 55, 7, 0, time.UTC)
 	wantMinUTC := time.Date(2026, 12, 15, 5, 55, 0, 0, time.UTC)
@@ -782,4 +743,80 @@ func TestTuiIndependentRefreshScheduling(t *testing.T) {
 	m.lastOrgCreditsRefreshAt = now + 60
 	assertEq(t, m.shouldRefreshOrgCredits(now+62, 60), false)
 	assertEq(t, m.shouldRefreshOrgCredits(now+120, 60), true)
+}
+
+func TestRenderQuotasBlocksTruncatesErrorAndNoteBeforeANSI(t *testing.T) {
+	now := int64(1797511428)
+	pal := makeTuiPalette(true)
+	longErr := "authentication token expired; run provider login again"
+	longNote := "monthly budget cap nearly exhausted on shared workspace"
+
+	for _, tc := range []struct {
+		name      string
+		fleet     bool
+		width     int
+		acct      AccountQuota
+		wantStart string
+	}{
+		{
+			name:  "compact-fleet-error",
+			fleet: true,
+			width: 44, // tight compact width where status budget is ~26
+			acct: AccountQuota{
+				Name: "claude", Provider: "claude", Host: "mac", Status: "error",
+				Error: longErr, FetchedAt: now,
+			},
+			wantStart: "authentication",
+		},
+		{
+			name:  "compact-local-error",
+			fleet: false,
+			width: 40, // tight compact width
+			acct: AccountQuota{
+				Name: "claude", Provider: "claude", Status: "error",
+				Error: longErr, FetchedAt: now,
+			},
+			wantStart: "authentication",
+		},
+		{
+			name:  "wide-fleet-error-tight",
+			fleet: true,
+			width: 88, // wide mode (>=86) with tight statusBudget (<18-rune SGR prefix)
+			acct: AccountQuota{
+				Name: "claude", Provider: "claude", Account: "alice", Plan: "max", Host: "mac",
+				Status: "error", Error: longErr, FetchedAt: now,
+			},
+			wantStart: "authenticati",
+		},
+		{
+			name:  "wide-local-note-tight",
+			fleet: false,
+			width: 88, // wide mode (>=86) with tight statusBudget
+			acct: AccountQuota{
+				Name: "openrouter", Provider: "openrouter", Account: "work", Plan: "pro",
+				Status: "ok", Note: longNote, FetchedAt: now,
+			},
+			wantStart: "monthly budget",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := sampleTuiModel(now)
+			m.fleetEnabled = tc.fleet
+			m.tab = tuiTabQuotas
+			m.snap.quotas = []AccountQuota{tc.acct}
+			blocks := m.renderQuotasBlocks(tc.width, 16, pal, m.snap.quotas, nil)
+			var lines []string
+			for _, b := range blocks {
+				lines = append(lines, b.lines...)
+			}
+			joined := strings.Join(lines, "\n")
+			plain := stripANSI(joined)
+			if !strings.Contains(plain, tc.wantStart) {
+				t.Fatalf("status message corrupted/over-truncated by ANSI prefix; want %q in:\n%s", tc.wantStart, plain)
+			}
+			if strings.Contains(plain, "[38;2;") {
+				t.Fatalf("broken SGR fragment leaked into plain output:\n%s", plain)
+			}
+		})
+	}
 }

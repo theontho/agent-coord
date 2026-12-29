@@ -437,7 +437,9 @@ func TestOrgCreditOpenAIAdminAPIAndCodexWhamAndGrants(t *testing.T) {
 	if sumLine := FormatOrgCreditSummaryLine(accWham, now); !strings.Contains(sumLine, "145.5 credits remaining") {
 		t.Fatalf("unexpected WHAM summary line: %q", sumLine)
 	}
-	whamDetails := strings.Join(FormatOrgCreditsDetailLines(accWham, now), "\n")
+	mWham := newTuiModel(&Args{}, &ElasticConfig{})
+	mWham.snap.now = now
+	whamDetails := strings.Join(mWham.buildOrgCreditDetailLines(accWham, 100, 96, false, tuiPalette{}), "\n")
 	if !strings.Contains(whamDetails, "145.5 credits") || strings.Contains(whamDetails, "$200.00") {
 		t.Fatalf("unexpected WHAM detail lines:\n%s", whamDetails)
 	}
@@ -619,12 +621,14 @@ expires_at = "2027-06-30"
 		}
 	}
 	pal := tuiPalette{}
-	wideLines := BuildOrgCreditsTUILines(rep, 110, pal, now)
-	compactLines := BuildOrgCreditsTUILines(rep, 60, pal, now)
+	wideLines := BuildOrgCreditsTUILinesWithHost(rep, 110, pal, now, -1, false, "")
+	compactLines := BuildOrgCreditsTUILinesWithHost(rep, 60, pal, now, -1, false, "")
 	if len(wideLines) != 5 || len(compactLines) != 4 {
 		t.Fatalf("unexpected TUI line counts: wide=%d compact=%d", len(wideLines), len(compactLines))
 	}
-	detailLines := FormatOrgCreditsDetailLines(rep.Accounts[0], now)
+	mDetail := newTuiModel(&Args{}, &ElasticConfig{})
+	mDetail.snap.now = now
+	detailLines := mDetail.buildOrgCreditDetailLines(rep.Accounts[0], 110, 106, false, pal)
 	if len(detailLines) < 2 {
 		t.Fatalf("expected detail lines, got %v", detailLines)
 	}

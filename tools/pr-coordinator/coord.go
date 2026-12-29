@@ -38,6 +38,9 @@ const (
 // coordDeriveMachines rebuilds the machine cards from recorded work and
 // the hosts' probes.
 func coordDeriveMachines(s *state.State, hosts []*config.Host, busy map[string]bool) {
+	if len(hosts) == 0 {
+		return
+	}
 	machines := []state.Machine{}
 	for _, spec := range hosts {
 		host := spec.Key
@@ -245,7 +248,11 @@ func coordMain(argv []string) int {
 		case "sync":
 			synced.apply(s)
 		}
-		coordRefresh(s)
+		if cmd == "machine" {
+			s.Updated = Now()
+		} else {
+			coordRefresh(s)
+		}
 		return nil
 	}))
 }

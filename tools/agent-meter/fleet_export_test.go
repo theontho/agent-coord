@@ -148,7 +148,7 @@ func TestCompleteSections(t *testing.T) {
 // own subcommand.
 func TestFleetExportMatchesCollector(t *testing.T) {
 	now := float64(time.Now().Unix())
-	setConst(t, &callFn, func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	setConst(t, &callFn, func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		switch str(req["op"]) {
 		case "status":
 			return map[string]any{

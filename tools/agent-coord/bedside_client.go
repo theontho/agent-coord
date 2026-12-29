@@ -167,7 +167,6 @@ type BedsideClient struct {
 
 	snapMu sync.RWMutex
 	snap   BedsideLiveSnapshot
-	info   BedsideInfo
 
 	reqMu   sync.Mutex
 	reqConn bedsideConn
@@ -223,15 +222,6 @@ func (c *BedsideClient) LiveSnapshot() (BedsideLiveSnapshot, bool) {
 		return BedsideLiveSnapshot{}, false
 	}
 	return s, true
-}
-
-// Info returns the most recent parsed BedsideInfo.
-func (c *BedsideClient) Info() (BedsideInfo, bool) {
-	c.snapMu.RLock()
-	info := c.info
-	ok := c.snap.Connected || len(info.Raw) > 0
-	c.snapMu.RUnlock()
-	return info, ok
 }
 
 // Close stops the background subscription and closes any open connections.
@@ -300,6 +290,11 @@ func (c *BedsideClient) subscribeOnce() bool {
 		return false
 	}
 	c.subMu.Lock()
+	if c.ctx.Err() != nil {
+		c.subMu.Unlock()
+		_ = conn.Close()
+		return false
+	}
 	c.subConn = conn
 	c.subMu.Unlock()
 	defer func() {
@@ -323,9 +318,6 @@ func (c *BedsideClient) subscribeOnce() bool {
 		return false
 	}
 	info := parseBedsideInfo(payload)
-	c.snapMu.Lock()
-	c.info = info
-	c.snapMu.Unlock()
 
 	if err := writeBedsideFrame(conn, bedsideReqSubscribe, nil); err != nil {
 		return false

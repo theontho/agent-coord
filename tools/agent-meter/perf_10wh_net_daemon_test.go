@@ -489,7 +489,7 @@ func Test10WH_CallCoordFastFailAndShortBackoff(t *testing.T) {
 
 	// 1. retry=0 on ENOENT fails immediately (<50ms).
 	start := time.Now()
-	if _, err := callCoord(map[string]any{"op": "status"}, missingSock, 0, false); err == nil {
+	if _, err := callCoord(map[string]any{"op": "status"}, missingSock, 0); err == nil {
 		t.Fatal("expected error for missing socket")
 	}
 	if d := time.Since(start); d > 100*time.Millisecond {
@@ -533,7 +533,7 @@ func Test10WH_CallCoordFastFailAndShortBackoff(t *testing.T) {
 		})
 	}()
 	start = time.Now()
-	rep, err := callCoord(map[string]any{"op": "ping"}, delayedSock, 2.0, false)
+	rep, err := callCoord(map[string]any{"op": "ping"}, delayedSock, 2.0)
 	elapsed := time.Since(start)
 	cancel()
 	<-srvDone
@@ -546,7 +546,7 @@ func Test10WH_CallCoordFastFailAndShortBackoff(t *testing.T) {
 
 	// 4. Absent daemon -> freshly started daemon on the same socket is detected immediately on next retry=0 call.
 	freshSock := filepath.Join(root, "fresh.sock")
-	if _, err := callCoord(map[string]any{"op": "ping"}, freshSock, 0, false); err == nil {
+	if _, err := callCoord(map[string]any{"op": "ping"}, freshSock, 0); err == nil {
 		t.Fatal("expected error while freshSock is absent")
 	}
 	fCtx, fCancel := context.WithCancel(context.Background())
@@ -558,7 +558,7 @@ func Test10WH_CallCoordFastFailAndShortBackoff(t *testing.T) {
 		})
 	}()
 	waitForUnixSocket(t, freshSock, 2*time.Second)
-	fRep, fErr := callCoord(map[string]any{"op": "ping"}, freshSock, 0, false)
+	fRep, fErr := callCoord(map[string]any{"op": "ping"}, freshSock, 0)
 	fCancel()
 	<-fDone
 	if fErr != nil || !truthy(fRep["ok"]) {
@@ -833,7 +833,7 @@ func Test10WH_FleetExportAndHistoryBinarySeek(t *testing.T) {
 			},
 		},
 	})
-	setConst(t, &callFn, func(req map[string]any, _ string, _ float64, _ bool) (map[string]any, error) {
+	setConst(t, &callFn, func(req map[string]any, _ string, _ float64) (map[string]any, error) {
 		if str(req["op"]) == "status" {
 			time.Sleep(25 * time.Millisecond)
 			return map[string]any{"leases": []any{}, "queue": []any{}, "alerts": []any{}}, nil

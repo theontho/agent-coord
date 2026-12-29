@@ -7,8 +7,9 @@ import (
 	"os"
 	"os/user"
 	"strings"
-	"syscall"
 	"time"
+
+	win "golang.org/x/sys/windows"
 )
 
 const bedsidePipePrefix = `\\.\pipe\`
@@ -60,31 +61,17 @@ type winPipeConn struct {
 	f *os.File
 }
 
-func (w *winPipeConn) Read(p []byte) (int, error)         { return w.f.Read(p) }
-func (w *winPipeConn) Write(p []byte) (int, error)        { return w.f.Write(p) }
-func (w *winPipeConn) Close() error                       { return w.f.Close() }
-func (w *winPipeConn) SetDeadline(t time.Time) error      { return nil }
-func (w *winPipeConn) SetReadDeadline(t time.Time) error  { return nil }
-func (w *winPipeConn) SetWriteDeadline(t time.Time) error { return nil }
+func (w *winPipeConn) Read(p []byte) (int, error)    { return w.f.Read(p) }
+func (w *winPipeConn) Write(p []byte) (int, error)   { return w.f.Write(p) }
+func (w *winPipeConn) Close() error                  { return w.f.Close() }
+func (w *winPipeConn) SetDeadline(t time.Time) error { return w.f.SetDeadline(t) }
 
 func openNamedPipe(path string) (bedsideConn, error) {
-	p16, err := syscall.UTF16PtrFromString(path)
+	f, err := os.OpenFile(path, os.O_RDWR|win.O_FILE_FLAG_OVERLAPPED, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	h, err := syscall.CreateFile(
-		p16,
-		syscall.GENERIC_READ|syscall.GENERIC_WRITE,
-		0,
-		nil,
-		syscall.OPEN_EXISTING,
-		0,
-		0,
-	)
-	if err != nil {
-		return nil, err
-	}
-	return &winPipeConn{f: os.NewFile(uintptr(h), path)}, nil
+	return &winPipeConn{f: f}, nil
 }
 
 func dialBedsideLocal(ctx context.Context, addr string) (bedsideConn, error) {

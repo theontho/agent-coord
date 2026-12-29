@@ -71,9 +71,7 @@ class BuiltArtifact:
 
 
 def repo_root() -> Path:
-    if root := os.environ.get("DEV_DEPLOY_ROOT"):
-        return Path(root).resolve()
-    return Path(__file__).resolve().parent.parent
+    return Path(os.environ["DEV_DEPLOY_ROOT"]).resolve()
 
 
 def load_tool_spec(root: Path, tool: str) -> ToolSpec:

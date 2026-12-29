@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -232,4 +234,99 @@ func TestExecWaitDelayPositiveWhenStopGraceZero(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Wait() blocked with PR_COORD_STOP_GRACE=0")
 	}
+}
+
+type stackTestRunner struct {
+	lockPath          string
+	shutdownChecks    *atomic.Int32
+	lockUnlockedEarly *atomic.Bool
+	mu                sync.Mutex
+	procs             int
+}
+
+type stackTestProcess struct {
+	lockPath          string
+	shutdownChecks    *atomic.Int32
+	lockUnlockedEarly *atomic.Bool
+	exitEarly         bool
+	stopped           chan struct{}
+}
+
+func (p *stackTestProcess) Pid() int { return 9001 }
+func (p *stackTestProcess) Wait() (int, error) {
+	if p.exitEarly {
+		return 0, nil
+	}
+	<-p.stopped
+	p.shutdownChecks.Add(1)
+	rel, err := lockFile(p.lockPath, false)
+	if !errors.Is(err, errLockHeld) {
+		p.lockUnlockedEarly.Store(true)
+		if err == nil {
+			rel()
+		}
+	}
+	return 0, nil
+}
+func (p *stackTestProcess) Signal(os.Signal) error {
+	select {
+	case <-p.stopped:
+	default:
+		close(p.stopped)
+	}
+	return nil
+}
+
+func (r *stackTestRunner) Run(context.Context, *Cmd) (Result, error) {
+	return Result{}, nil
+}
+
+func (r *stackTestRunner) Start(_ context.Context, _ *Cmd) (Process, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.procs++
+	// First child exits immediately to trigger stack shutdown while others are still running.
+	return &stackTestProcess{
+		lockPath:          r.lockPath,
+		shutdownChecks:    r.shutdownChecks,
+		lockUnlockedEarly: r.lockUnlockedEarly,
+		exitEarly:         r.procs == 1,
+		stopped:           make(chan struct{}),
+	}, nil
+}
+
+func TestRunStackHoldsLockUntilChildrenStop(t *testing.T) {
+	c := NewFixture(t)
+	if err := os.MkdirAll(c.DataPath("locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Patch(t, &P, p)
+	lockPath := filepath.Join(P.Data, "locks", "stack.lock")
+	var shutdownChecks atomic.Int32
+	var lockUnlockedEarly atomic.Bool
+	Patch(t, &app, &App{
+		Stdin:      strings.NewReader(""),
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+		Environ:    c.Env,
+		Runner:     &stackTestRunner{lockPath: lockPath, shutdownChecks: &shutdownChecks, lockUnlockedEarly: &lockUnlockedEarly},
+		Clock:      c.Clock,
+		Executable: "pr-coord",
+	})
+	_ = runStack(context.Background(), nil)
+	if shutdownChecks.Load() <= 0 {
+		t.Fatal("expected at least one shutdown-stopped child to verify stack.lock")
+	}
+	if lockUnlockedEarly.Load() {
+		t.Fatal("stack.lock was released or unreadable before child processes finished stopping")
+	}
+	rel, err := lockFile(lockPath, false)
+	if err != nil {
+		t.Fatalf("stack.lock still held after runStack returned: %v", err)
+	}
+	rel()
 }

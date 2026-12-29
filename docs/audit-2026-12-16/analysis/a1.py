@@ -1,6 +1,6 @@
 import sys;sys.path.insert(0,'.')
 from load import *
-import statistics as st,time,re
+import statistics as st,time
 G=2**30
 def q(v,p):
     v=sorted(v); return v[min(len(v)-1,int(p*len(v)))] if v else float('nan')

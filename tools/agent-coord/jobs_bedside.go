@@ -24,7 +24,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -137,26 +136,12 @@ func readBedsideJobs(dir string, since float64) (*BedsideJobsDataset, error) {
 		return nil, fmt.Errorf("bedside jobs directory not found at %s", dir)
 	}
 	ds := &BedsideJobsDataset{Dir: dir}
-	minMonth := ""
-	if since > 0 {
-		minMonth = time.Unix(int64(since), 0).UTC().Format("2006-01")
-	}
-	paths, _ := filepath.Glob(filepath.Join(dir, "*.jsonl*"))
-	sort.Strings(paths)
-	for _, p := range paths {
-		base := filepath.Base(p)
-		stem := strings.SplitN(base, ".", 2)[0]
-		if !monthPattern.MatchString(stem) {
-			continue
-		}
-		if minMonth != "" && stem < minMonth {
-			continue
-		}
+	for _, p := range monthlyJSONLFiles(dir, since) {
 		recs, err := readBedsideJobFile(p, since)
 		if err != nil {
 			continue
 		}
-		ds.FilesRead = append(ds.FilesRead, base)
+		ds.FilesRead = append(ds.FilesRead, filepath.Base(p))
 		for _, r := range recs {
 			ds.Records = append(ds.Records, r)
 			if ds.OldestTS == 0 || (r.End > 0 && r.End < ds.OldestTS) {

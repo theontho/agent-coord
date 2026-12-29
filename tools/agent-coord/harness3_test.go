@@ -68,11 +68,5 @@ func assertError(t *testing.T, r reply) {
 }
 
 func historyEvents(f *fixture, event string) []map[string]any {
-	out := []map[string]any{}
-	for _, e := range f.history() {
-		if e["event"] == event {
-			out = append(out, e)
-		}
-	}
-	return out
+	return eventsOf(f.history(), event)
 }

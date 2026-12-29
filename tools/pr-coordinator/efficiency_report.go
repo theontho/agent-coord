@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -154,9 +155,14 @@ func efficiencyReportBounds(value string) (int, error) {
 	if m == nil {
 		return 0, errors.New("week must use YYYY-Www (ISO week)")
 	}
-	var year, week int
-	fmt.Sscan(m[1], &year)
-	fmt.Sscan(m[2], &week)
+	year, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, fmt.Errorf("year is out of range: %w", err)
+	}
+	week, err := strconv.Atoi(m[2])
+	if err != nil {
+		return 0, fmt.Errorf("invalid week: %w", err)
+	}
 	if year < 1 {
 		return 0, fmt.Errorf("year is out of range: %d", year)
 	}

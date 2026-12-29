@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,16 +21,16 @@ func TestReadBedsideJobsAndMergeDedup(t *testing.T) {
 	// Linux bedside job record (with PSI, VRAM, SM, energy) + macOS job record (null PSI/VRAM).
 	decLines := strings.Join([]string{
 		`{"v":1,"lease":"L10","unit":"agent-coord-L10-1234.scope","label":"cargo test","as":"wt1","repo":"/home/u/bedside","locks":"gpu","start":` +
-			itoa64(ts1-120) + `,"end":` + itoa64(ts1) + `,"wall":120,"res_cores":4.00,"res_mem":8589934592,"cpu_user_s":210.5,"cpu_sys_s":12.3,"cpu_seen_s":222.8,"cores_avg":1.86,"cores_p95":3.50,"cores_max":4.00,"mem_peak":2147483648,"mem_avg":1073741824,"io_r":104857600,"io_w":52428800,"psi_cpu_s":1.2,"psi_mem_s":0.4,"psi_io_s":0.8,"vram_peak":4294967296,"sm_avg":75.5,"gpu_active_s":90,"e_cpu_wh":2.500,"e_gpu_wh":5.000,"e_wh":7.500}`,
+			strconv.FormatInt(ts1-120, 10) + `,"end":` + strconv.FormatInt(ts1, 10) + `,"wall":120,"res_cores":4.00,"res_mem":8589934592,"cpu_user_s":210.5,"cpu_sys_s":12.3,"cpu_seen_s":222.8,"cores_avg":1.86,"cores_p95":3.50,"cores_max":4.00,"mem_peak":2147483648,"mem_avg":1073741824,"io_r":104857600,"io_w":52428800,"psi_cpu_s":1.2,"psi_mem_s":0.4,"psi_io_s":0.8,"vram_peak":4294967296,"sm_avg":75.5,"gpu_active_s":90,"e_cpu_wh":2.500,"e_gpu_wh":5.000,"e_wh":7.500}`,
 		`{"v":1,"lease":"L11","unit":"pid-5555","label":"go test","as":"wt2","repo":"/home/u/agent-coord","locks":"","start":` +
-			itoa64(ts2-60) + `,"end":` + itoa64(ts2) + `,"wall":60,"res_cores":2.00,"res_mem":4294967296,"cpu_user_s":80.0,"cpu_sys_s":5.0,"cpu_seen_s":85.0,"cores_avg":1.42,"cores_p95":1.75,"cores_max":2.00,"mem_peak":1073741824,"mem_avg":536870912,"io_r":10485760,"io_w":2097152,"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null,"e_cpu_wh":0.800,"e_gpu_wh":0.000,"e_wh":0.800}`,
+			strconv.FormatInt(ts2-60, 10) + `,"end":` + strconv.FormatInt(ts2, 10) + `,"wall":60,"res_cores":2.00,"res_mem":4294967296,"cpu_user_s":80.0,"cpu_sys_s":5.0,"cpu_seen_s":85.0,"cores_avg":1.42,"cores_p95":1.75,"cores_max":2.00,"mem_peak":1073741824,"mem_avg":536870912,"io_r":10485760,"io_w":2097152,"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null,"e_cpu_wh":0.800,"e_gpu_wh":0.000,"e_wh":0.800}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "2026-12.jsonl"), []byte(decLines), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Older gzipped month file.
 	octLine := `{"v":1,"lease":"L1","unit":"agent-coord-L1-99.scope","label":"old-build","as":"wt1","repo":"/home/u/bedside","locks":"","start":` +
-		itoa64(tsOld-300) + `,"end":` + itoa64(tsOld) + `,"wall":300,"res_cores":4,"res_mem":4294967296,"mem_peak":1073741824,"e_cpu_wh":1.2,"e_gpu_wh":0,"e_wh":1.2}` + "\n"
+		strconv.FormatInt(tsOld-300, 10) + `,"end":` + strconv.FormatInt(tsOld, 10) + `,"wall":300,"res_cores":4,"res_mem":4294967296,"mem_peak":1073741824,"e_cpu_wh":1.2,"e_gpu_wh":0,"e_wh":1.2}` + "\n"
 	gzFile, err := os.Create(filepath.Join(dir, "2026-10.jsonl.gz"))
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +115,7 @@ func TestCLIJobsAndReportBedsideFlags(t *testing.T) {
 	now := float64(time.Now().Unix())
 	bedDir := t.TempDir()
 	line := `{"v":1,"lease":"L50","unit":"agent-coord-L50-1.scope","label":"train","as":"wt1","repo":"/tmp/ml","locks":"gpu","start":` +
-		itoa64(int64(now)-300) + `,"end":` + itoa64(int64(now)-10) + `,"wall":290,"res_cores":8,"res_mem":17179869184,"cores_avg":6.5,"cores_max":8,"mem_peak":8589934592,"io_r":52428800,"io_w":10485760,"vram_peak":12884901888,"sm_avg":88.0,"e_cpu_wh":4.0,"e_gpu_wh":18.5,"e_wh":22.5}` + "\n"
+		strconv.FormatInt(int64(now)-300, 10) + `,"end":` + strconv.FormatInt(int64(now)-10, 10) + `,"wall":290,"res_cores":8,"res_mem":17179869184,"cores_avg":6.5,"cores_max":8,"mem_peak":8589934592,"io_r":52428800,"io_w":10485760,"vram_peak":12884901888,"sm_avg":88.0,"e_cpu_wh":4.0,"e_gpu_wh":18.5,"e_wh":22.5}` + "\n"
 	month := time.Unix(int64(now), 0).UTC().Format("2006-01")
 	if err := os.WriteFile(filepath.Join(bedDir, month+".jsonl"), []byte(line), 0o600); err != nil {
 		t.Fatal(err)
@@ -172,9 +173,4 @@ func TestCLIJobsAndReportBedsideFlags(t *testing.T) {
 	if fv(repOut["jobs"]) != 2 || fv(repOut["bedside_added"]) != 1 {
 		t.Fatalf("report json mismatch: %+v", repOut)
 	}
-}
-
-func itoa64(v int64) string {
-	b, _ := json.Marshal(v)
-	return string(b)
 }

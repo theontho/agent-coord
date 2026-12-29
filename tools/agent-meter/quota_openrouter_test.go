@@ -2,6 +2,7 @@ package meter
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -559,4 +560,41 @@ func TestOpenRouterDSHEnvDiscovery(t *testing.T) {
 	if len(creds2) < 1 || creds2[0].Token != "sk-or-dsh-custom" {
 		t.Fatalf("expected DSH_HOME/.env first, got %+v", creds2)
 	}
+}
+
+func TestOpenRouterKeyTransportErrorAndCredAccountFallback(t *testing.T) {
+	savedKey, savedCredits, savedDo := openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo
+	t.Cleanup(func() {
+		openRouterKeyEndpoint, openRouterCreditsURL, quotaOpenRouterHTTPDo = savedKey, savedCredits, savedDo
+	})
+	openRouterKeyEndpoint = "https://openrouter.example/api/v1/key"
+	openRouterCreditsURL = "https://openrouter.example/api/v1/credits"
+
+	// 1. /key transport error while /credits succeeds must not log "HTTP 0",
+	// and must fall back to cred.Account when /key provided no label.
+	quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+		if req.URL.Path == "/api/v1/key" {
+			return 0, nil, errors.New("dial tcp timeout")
+		}
+		return http.StatusOK, []byte(`{"data":{"total_credits":50,"total_usage":10}}`), nil
+	}
+	cred := openRouterCredential{Token: "sk-or-secret-token", Account: "alice@example.com"}
+	q, retryNext := fetchOpenRouterCredential(cred, "openrouter", 1797511428)
+	assertEq(t, retryNext, false)
+	assertEq(t, q.Error, "")
+	assertEq(t, q.Account, "alice@example.com")
+	if strings.Contains(q.Note, "HTTP 0") || !strings.Contains(q.Note, "dial tcp timeout") {
+		t.Fatalf("unexpected note for /key transport error: %q", q.Note)
+	}
+
+	// 2. Masked sk-or- label from /key must still fall back to cred.Account.
+	quotaOpenRouterHTTPDo = func(req *http.Request) (int, []byte, error) {
+		if req.URL.Path == "/api/v1/key" {
+			return http.StatusOK, []byte(`{"data":{"label":"sk-or-v1-abcd...1234","usage_daily":1.2}}`), nil
+		}
+		return http.StatusOK, []byte(`{"data":{"total_credits":50,"total_usage":10}}`), nil
+	}
+	qMasked, retryNextMasked := fetchOpenRouterCredential(cred, "openrouter", 1797511428)
+	assertEq(t, retryNextMasked, false)
+	assertEq(t, qMasked.Account, "alice@example.com")
 }

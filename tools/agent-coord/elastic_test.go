@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 // -- request form
@@ -503,4 +504,35 @@ func TestStartPastTheShareIsGivenBackToAnotherProject(t *testing.T) {
 	assertFloats(t, f.sizes(o, e, next), 2, 4, 2) // p back to its share for o
 	events := f.resizedEvents()
 	assertEq(t, events[len(events)-1]["kind"], any("preempted"))
+}
+
+func TestResizeJobFailedGrowthLogsTargetAndPreservesResizedAt(t *testing.T) {
+	f := newFixture(t)
+	f.clock.freeze(1000)
+	f.c.resize = func(scope string, cores float64) bool { return false }
+	x := &Lease{
+		ID: "L1", Agent: "a", Label: "el", Cores: 2, MinCores: 2, MaxCores: 8, Elastic: true,
+		Scope: "agent-coord-L1-100.scope", PID: 100, ResizedAt: ptr(900.0),
+	}
+	f.c.State.Leases = append(f.c.State.Leases, x)
+
+	f.c.prevAt.Store(time.Now().UnixNano())
+	f.c.resizeAsync = true
+	res := f.c.resizeLease(x, 6, "grew", "growing")
+	assertEq(t, res, resizePending)
+	assertEq(t, x.Cores, 6.0)
+	job := f.c.resizeJobs[0]
+	f.c.resizeJobs = nil
+
+	f.clock.advance(5)
+	f.c.resizeJob(job)
+
+	assertEq(t, x.Cores, 2.0)
+	assertEq(t, *x.ResizedAt, 1000.0) // not reset again to 1005 by a redundant applySize
+	events := eventsOf(f.history(), "resized")
+	// 1 event from resizeLease ("grew") + 1 retry event from resizeJob (not 2).
+	assertEq(t, len(events), 2)
+	assertEq(t, events[1]["kind"], "retry")
+	assertEq(t, events[1]["from"], 2.0)
+	assertContains(t, str(events[1]["reason"]), "resize to 6 cores failed")
 }

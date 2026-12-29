@@ -28,9 +28,6 @@ var (
 	lifecycleModelPriority = []string{"queue", "hosted", "refresh", "cert", "review", "lane", "checks", "dev"}
 )
 
-// lifecycleModelWeb is the repository's web URL.
-func lifecycleModelWeb() string { return P.Web }
-
 // lifecycleFullmatch compiles a pattern that must match the whole text.
 func lifecycleFullmatch(pattern string) *regexp.Regexp {
 	return regexp.MustCompile(`\A(?:` + pattern + `)\z`)
@@ -536,7 +533,7 @@ func lifecycleModelCertifications(number int, idx *lcHistoryIndex, statuses map[
 			groups[k] = append(groups[k], lmMilestone{at: ex.at, state: st, source: "Coordinator certification exit"})
 		}
 	}
-	web := lifecycleModelWeb()
+	web := P.Web
 	for _, k := range order {
 		sha, platform := k.sha, k.layer
 		milestones := slices.Clone(groups[k])
@@ -661,7 +658,7 @@ func lifecycleModelBuild(number int, pr *ghPR, runs []ghRun, jobLists map[int][]
 
 func lifecycleModelBuildIndexed(number int, pr *ghPR, runs []ghRun, jobLists map[int][]ghJob, checks map[string][]ghCheck,
 	statuses map[string][]ghStatus, groups []ghRun, histIdx *lcHistoryIndex, train *lcTrainRow, holder *int, now int) *lcSeries {
-	link := fmt.Sprintf("%s/pull/%d", lifecycleModelWeb(), number)
+	link := fmt.Sprintf("%s/pull/%d", P.Web, number)
 	created, _ := lcInstant(pr.CreatedAt)
 	var byTime []lmTimed
 	for i := range pr.Events {

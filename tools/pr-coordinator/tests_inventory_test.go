@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/config"
 )
 
 // evidenceProject sets P to a project whose checkout is an empty Git
@@ -368,5 +370,67 @@ func TestStreamingTestsSnapshotMatchesDirectAccumulators(t *testing.T) {
 		if f.Name == "tests/test_y.py" && f.Reports != 1 {
 			t.Fatalf("test_y.py reports = %d, want 1", f.Reports)
 		}
+	}
+}
+
+func TestTestsPageCacheInvalidatesOnProjectSwitchAndWorkflowEdits(t *testing.T) {
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	for _, r := range []string{root1, root2} {
+		if err := os.MkdirAll(filepath.Join(r, ".github", "workflows"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wf1 := filepath.Join(root1, ".github", "workflows", "ci.yml")
+	if err := os.WriteFile(wf1, []byte("name: First Suite\non:\n  pull_request:\njobs:\n  unit:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wf2 := filepath.Join(root2, ".github", "workflows", "ci.yml")
+	if err := os.WriteFile(wf2, []byte("name: Second Suite\non:\n  pull_request:\njobs:\n  lint:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := &Project{
+		Name: "p1", Repo: "org/one", Web: "https://example.com/one",
+		Checkout: root1, Data: filepath.Join(root1, "data"), Base: "main",
+		Cfg: config.Default(),
+	}
+	p1.Cfg.Tests.PolicyNote = "note-one"
+	p2 := &Project{
+		Name: "p2", Repo: "org/two", Web: "https://example.com/two",
+		Checkout: root2, Data: filepath.Join(root2, "data"), Base: "main",
+		Cfg: config.Default(),
+	}
+	p2.Cfg.Tests.PolicyNote = "note-two"
+
+	Patch(t, &P, p1)
+	page1, err := testsPagePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page1, "First Suite") || !strings.Contains(page1, "note-one") {
+		t.Fatalf("page1 missing project 1 content")
+	}
+
+	// Switch projects when neither has tests_inventory.json yet.
+	P = p2
+	page2, err := testsPagePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page2, "Second Suite") || !strings.Contains(page2, "note-two") || strings.Contains(page2, "First Suite") {
+		t.Fatalf("page2 served stale project 1 cache after project switch")
+	}
+
+	// Edit workflow file in p2 without creating tests_inventory.json.
+	if err := os.WriteFile(wf2, []byte("name: Second Suite Updated\non:\n  pull_request:\njobs:\n  lint:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	page2Updated, err := testsPagePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(page2Updated, "Second Suite Updated") {
+		t.Fatalf("page2Updated did not invalidate on workflow file edit")
 	}
 }

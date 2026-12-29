@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -523,7 +524,7 @@ func lifecycleCollect() error {
 				triage[int(*row.N)] = true
 			}
 		}
-	} else if !isMissing(err) {
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	holders := map[int]int{}
@@ -538,7 +539,7 @@ func lifecycleCollect() error {
 				}
 			}
 		}
-	} else if !isMissing(err) {
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	tracked := map[int]bool{}

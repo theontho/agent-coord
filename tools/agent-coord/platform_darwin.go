@@ -262,35 +262,6 @@ func tableWalk() func(pid int) []int {
 	}
 }
 
-func treeFootprint(pid int) int64 { return footprintPIDs(treePIDs(pid)) }
-
-// footprintPIDs is the memory footprint of pids (a walked tree).
-func footprintPIDs(pids []int) int64 {
-	var total int64
-	for _, p := range pids {
-		total += footprint(p)
-	}
-	return total
-}
-
-// treeCPUSeconds is the CPU time of the live process tree; reaped children
-// are unavailable.
-func treeCPUSeconds(pid int) (float64, bool) { return cpuSecondsPIDs(treePIDs(pid)) }
-
-// cpuSecondsPIDs is treeCPUSeconds of a walked tree (root first).
-func cpuSecondsPIDs(pids []int) (float64, bool) {
-	root, ok := cpuSeconds(pids[0], true)
-	if !ok {
-		return 0, false
-	}
-	for _, child := range pids[1:] {
-		if v, ok := cpuSeconds(child, true); ok {
-			root += v
-		}
-	}
-	return root, true
-}
-
 func scopeMemoryPIDs(pids []int) (int64, *int64, bool) { return 0, nil, false }
 func cpuPressure() *float64                            { return nil }
 func leaseCgroupsPIDs(pids []int, managed bool) map[string]bool {

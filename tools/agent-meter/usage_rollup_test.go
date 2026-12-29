@@ -543,7 +543,7 @@ func TestUsageRollupCLIFlagAndScanPersistence(t *testing.T) {
 	t.Cleanup(func() { stdout = oldStdout })
 	savedCall := callFn
 	t.Cleanup(func() { callFn = savedCall })
-	callFn = func(map[string]any, string, float64, bool) (map[string]any, error) {
+	callFn = func(map[string]any, string, float64) (map[string]any, error) {
 		t.Fatal("daemon IPC should not be called when fresh usage-rollup.json is on disk")
 		return nil, nil
 	}
