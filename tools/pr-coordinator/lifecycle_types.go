@@ -6,11 +6,8 @@ package prcoord
 
 import (
 	"encoding/json"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -289,20 +286,11 @@ func lifecycleLoad(name string, v any) bool {
 	return json.Unmarshal(data, v) == nil
 }
 
-// lifecycleWrite writes compact JSON through NAME with its suffix replaced
-// by .new.
+// lifecycleWrite writes compact JSON atomically to DATA/name.
 func lifecycleWrite(name string, value any) error {
 	raw, err := state.Marshal(value)
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(P.Data, name)
-	temp := strings.TrimSuffix(target, filepath.Ext(target)) + ".new"
-	if err := os.WriteFile(temp, append(raw, '\n'), 0o666); err != nil {
-		return err
-	}
-	return os.Rename(temp, target)
+	return state.WriteFileAtomic(filepath.Join(P.Data, name), append(raw, '\n'))
 }
-
-// isMissing reports a file that does not exist.
-func isMissing(err error) bool { return errors.Is(err, fs.ErrNotExist) }

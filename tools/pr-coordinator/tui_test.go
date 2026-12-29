@@ -741,7 +741,10 @@ func TestTuiPRLogDiscoveryAndBoundedTail(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	// Discover multiple logs for PR #101 (cert-101-*, retry-101-cert.log, stack-merge-101-*).
-	logs := tuiDiscoverPRLogs(c.Data, 101, "see retry-101-cert.log")
+	logs, logErr := tuiDiscoverPRLogsWithErr(c.Data, 101, "see retry-101-cert.log")
+	if logErr != "" {
+		t.Fatalf("unexpected log discovery error: %s", logErr)
+	}
 	if len(logs) != 3 {
 		t.Fatalf("expected 3 logs for PR #101, got %d: %+v", len(logs), logs)
 	}
@@ -1203,5 +1206,17 @@ func TestTuiDevBannerLocalTimeAndLiveAge(t *testing.T) {
 	narrowBar2 := stripANSI(strings.Split(m.renderFrame(44, 24, false), "\n")[0])
 	if !strings.Contains(narrowBar2, "21:55 (2h5m ago)") {
 		t.Fatalf("narrow dev bar after tick = %q, want 21:55 (2h5m ago)", narrowBar2)
+	}
+}
+
+func TestTuiPRCertCellCanonicalPassAndFail(t *testing.T) {
+	pal := tuiPalette{}
+	passRow := tuiPRRow{Certs: []state.Cert{{Status: "pass"}}}
+	if got := stripANSI(tuiPRCertCell(passRow, pal)); got != "1✓" {
+		t.Fatalf("tuiPRCertCell(pass) = %q, want 1✓", got)
+	}
+	failRow := tuiPRRow{Certs: []state.Cert{{Status: "fail"}}}
+	if got := stripANSI(tuiPRCertCell(failRow, pal)); got != "1✗" {
+		t.Fatalf("tuiPRCertCell(fail) = %q, want 1✗", got)
 	}
 }

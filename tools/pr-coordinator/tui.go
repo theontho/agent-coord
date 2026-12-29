@@ -1874,6 +1874,21 @@ func tuiFetchGitHubIssues(
 		row.AssignedHost = assignedHost
 
 		// Evaluate eligibility using exact events.go semantics.
+		setBasicEligibility := func() {
+			switch {
+			case len(row.LinkedPRs) > 0:
+				row.Eligibility = "IN-PR"
+				row.EligDetail = fmt.Sprintf("#%d", row.LinkedPRs[0])
+			case row.ActiveAgent != "":
+				row.Eligibility = "ACTIVE"
+				row.EligDetail = row.ActiveAgent
+			case isPriority:
+				row.Eligibility = "PRIORITY"
+				row.EligDetail = "priority"
+			default:
+				row.Eligibility = "ELIGIBLE"
+			}
+		}
 		switch {
 		case parkedReason != "":
 			row.Eligibility = "PARKED"
@@ -1890,30 +1905,14 @@ func tuiFetchGitHubIssues(
 				} else {
 					row.EligDetail = "author:" + row.Author
 				}
-			} else if len(row.LinkedPRs) > 0 {
-				row.Eligibility = "IN-PR"
-				row.EligDetail = fmt.Sprintf("#%d", row.LinkedPRs[0])
-			} else if row.ActiveAgent != "" {
-				row.Eligibility = "ACTIVE"
-				row.EligDetail = row.ActiveAgent
-			} else if isPriority {
-				row.Eligibility = "PRIORITY"
-				row.EligDetail = "priority"
 			} else {
-				row.Eligibility = "ELIGIBLE"
-				row.EligDetail = "creator-ok"
+				setBasicEligibility()
+				if row.Eligibility == "ELIGIBLE" {
+					row.EligDetail = "creator-ok"
+				}
 			}
-		case len(row.LinkedPRs) > 0:
-			row.Eligibility = "IN-PR"
-			row.EligDetail = fmt.Sprintf("#%d", row.LinkedPRs[0])
-		case row.ActiveAgent != "":
-			row.Eligibility = "ACTIVE"
-			row.EligDetail = row.ActiveAgent
-		case isPriority:
-			row.Eligibility = "PRIORITY"
-			row.EligDetail = "priority"
 		default:
-			row.Eligibility = "ELIGIBLE"
+			setBasicEligibility()
 		}
 		tuiSanitizeIssue(&row)
 		out = append(out, row)
@@ -4304,7 +4303,7 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	if height < 10 {
 		height = 10
 	}
-	m.layout = tuiLayout{lastWidth: width, lastHeight: height, listTab: -1}
+	m.layout = tuiLayout{listTab: -1}
 
 	// Lazily ensure per-PR lifecycle segments/waste are loaded from the
 	// unredacted dataDir before privacy redaction runs.
@@ -4411,8 +4410,6 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	}
 
 	bodyStartRow := len(lines) + 1
-	m.layout.bodyTopRow = bodyStartRow
-	m.layout.bodyBotRow = bodyStartRow + bodyH - 1
 
 	var body []string
 	var scrollHint string
@@ -4855,11 +4852,9 @@ func (m *tuiModel) renderOverview(width, bodyH, bodyStartRow int, pal tuiPalette
 		if len(hist) > 0 {
 			graphW := max(12, innerW-2)
 			graphH := 4
-			runningSeries := make([]float64, len(hist))
 			totalSeries := make([]float64, len(hist))
 			maxVal := m.snap.runnerLimit
 			for i, pt := range hist {
-				runningSeries[i] = pt.Running
 				totalSeries[i] = pt.Running + pt.Waiting
 				if totalSeries[i] > maxVal {
 					maxVal = totalSeries[i]
@@ -5171,9 +5166,9 @@ func tuiPRCertCell(p tuiPRRow, pal tuiPalette) string {
 		switch c.Status {
 		case "running", "queued":
 			running++
-		case "failed", "error":
+		case "failed", "error", "fail":
 			failed++
-		case "passed", "ok", "success":
+		case "passed", "ok", "success", "pass":
 			if len(p.Local) == 0 {
 				passed++
 			}
@@ -5961,8 +5956,11 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		if m.snap.dashURL != "" {
 			m.dashStatus = "configured"
 		}
-		if fl.liveGH && !fl.offline && !noConfig && proj.Repo != "" {
-			issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+		refreshDumpIssues := func(p *Project, noCfg, offline bool) {
+			if !fl.liveGH || offline || noCfg || p.Repo == "" {
+				return
+			}
+			issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, p, m.snap.triage, m.snap.state.Agents, m.viewerCache)
 			m.viewerCache = viewer
 			if err != nil {
 				m.snap.issuesSource = "error"
@@ -5975,6 +5973,7 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 			}
 			m.snapSeq++
 		}
+		refreshDumpIssues(proj, noConfig, fl.offline)
 
 		// Render once before replaying keys so m.layout has hit zones for any mouse events in --keys.
 		useColor := dumpANSI && !fl.noColor
@@ -5999,19 +5998,8 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				} else if act.reloadLocal {
 					m.forceReloadLocal(app.Clock.Now(), false)
 				}
-				if act.refreshGitHub && fl.liveGH && !m.offline && !m.noConfig && m.proj.Repo != "" {
-					issues, viewer, err := tuiFetchGitHubIssues(ctx, app.Runner, app.Environ, m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
-					m.viewerCache = viewer
-					if err != nil {
-						m.snap.issuesSource = "error"
-						m.snap.issuesErr = err.Error()
-					} else {
-						m.snap.issues = issues
-						m.snap.issuesSource = "github"
-						m.snap.issuesViewer = viewer
-						m.snap.issuesLoaded = true
-					}
-					m.snapSeq++
+				if act.refreshGitHub {
+					refreshDumpIssues(m.proj, m.noConfig, m.offline)
 				}
 				_ = m.renderFrame(w, h, useColor)
 			}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
 )
@@ -137,6 +138,25 @@ func TestReportMarksMissingDataAndPartialWeek(t *testing.T) {
 	}
 	if _, err := efficiencyReportBounds("2021-W53"); err == nil {
 		t.Fatal("accepted 2021-W53")
+	}
+	// Weeks 08 and 09 have leading zeros and must parse in decimal, not octal.
+	for _, tc := range []struct {
+		week string
+		want int
+	}{
+		{"2026-W08", int(time.Date(2026, 2, 16, 0, 0, 0, 0, time.UTC).Unix())},
+		{"2026-W09", int(time.Date(2026, 2, 23, 0, 0, 0, 0, time.UTC).Unix())},
+	} {
+		got, err := efficiencyReportBounds(tc.week)
+		if err != nil {
+			t.Fatalf("efficiencyReportBounds(%q): %v", tc.week, err)
+		}
+		if got != tc.want {
+			t.Fatalf("efficiencyReportBounds(%q) = %d, want %d", tc.week, got, tc.want)
+		}
+		if roundtrip := efficiencyReportWeekOf(got); roundtrip != tc.week {
+			t.Fatalf("efficiencyReportWeekOf(%d) = %q, want %q", got, roundtrip, tc.week)
+		}
 	}
 }
 

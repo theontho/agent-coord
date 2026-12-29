@@ -27,38 +27,6 @@ func wtCleanGit(ctx context.Context, worktree string, args ...string) (string, e
 	return r.Stdout, checkExit(r)
 }
 
-type wtCleanEntry struct {
-	path  string
-	parts []string
-}
-
-// wtCleanRegistered lists registered worktrees (resolved path -> porcelain
-// fields) in git's order.
-func wtCleanRegistered(ctx context.Context) ([]wtCleanEntry, error) {
-	list, err := wtCleanGit(ctx, P.Checkout, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return nil, err
-	}
-	var out []wtCleanEntry
-	for _, record := range strings.Split(list, "\x00\x00") {
-		parts := strings.Split(record, "\x00")
-		if !strings.HasPrefix(parts[0], "worktree ") {
-			continue
-		}
-		path := Resolve(parts[0][len("worktree "):])
-		replaced := false
-		for i := range out {
-			if out[i].path == path {
-				out[i].parts, replaced = parts, true
-			}
-		}
-		if !replaced {
-			out = append(out, wtCleanEntry{path, parts})
-		}
-	}
-	return out, nil
-}
-
 // Prune generated trees before walking: small text fixtures are not run evidence.
 func wtCleanGeneratedDir(name string) bool {
 	switch name {
@@ -188,9 +156,6 @@ func wtScanWorktreeSymlinks(wt string) []wtSymlink {
 				ctyp := child.Type()
 				if ctyp&fs.ModeSymlink != 0 {
 					links = append(links, wtSymlink{path: childPath, target: Resolve(childPath)})
-					if IsDir(childPath) {
-						subdirs = append(subdirs, childPath)
-					}
 				} else if ctyp.IsDir() {
 					subdirs = append(subdirs, childPath)
 				}
@@ -217,7 +182,7 @@ type wtSymlinkIndex struct {
 	links  [][]wtSymlink
 }
 
-func newWTSymlinkIndex(entries []wtCleanEntry) *wtSymlinkIndex {
+func newWTSymlinkIndex(entries []worktreeEntry) *wtSymlinkIndex {
 	idx := &wtSymlinkIndex{
 		owners: make([]string, len(entries)),
 		links:  make([][]wtSymlink, len(entries)),
@@ -288,7 +253,7 @@ func wtClean(ctx context.Context, paths []string, from string, apply bool) error
 			}
 		}
 	}
-	entries, err := wtCleanRegistered(ctx)
+	entries, err := worktreesBranches(ctx)
 	if err != nil {
 		return err
 	}

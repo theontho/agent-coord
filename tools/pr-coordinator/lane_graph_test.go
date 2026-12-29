@@ -219,3 +219,44 @@ func TestGraphCollectComputesConflictsAndWaits(t *testing.T) {
 		t.Fatalf("waits = %+v, want %+v", g.Waits, wantWaits)
 	}
 }
+
+func TestGraphCollectHandlesSpacesAndGitErrors(t *testing.T) {
+	c := NewFixture(t)
+	if err := os.MkdirAll(c.DataPath("locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.WriteFile(c.DataPath("triage.jsonl"), `{"n":1,"title":"A","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n"+
+		`{"n":2,"title":"B","draft":false,"queue":null,"merge":"CLEAN","labels":[]}`+"\n")
+	var mergeTreeCalled bool
+	failDiff := false
+	c.Handle("git", func(inv *Invocation) int {
+		args := strings.Join(inv.Args, " ")
+		switch {
+		case inv.Has("fetch"):
+			return 0
+		case inv.Has("diff") && inv.Has("--name-only"):
+			if failDiff {
+				return 1
+			}
+			inv.Printf("dir with spaces/file name.go\n")
+			return 0
+		case inv.Has("merge-tree"):
+			mergeTreeCalled = true
+			if strings.Contains(args, "refs/coord/graph/1") && strings.Contains(args, "refs/coord/graph/2") {
+				inv.Printf("treeoid\ndir with spaces/file name.go\n")
+				return 1
+			}
+			return 0
+		}
+		return 0
+	})
+	c.Command("graph")
+	if !mergeTreeCalled {
+		t.Fatal("expected merge-tree for shared file path containing spaces")
+	}
+	failDiff = true
+	res := c.Run(Opts{}, "graph")
+	if res.Code == 0 {
+		t.Fatal("expected graph to fail when git diff fails")
+	}
+}

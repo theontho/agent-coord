@@ -280,7 +280,7 @@ func cancelStale(ctx context.Context) error {
 		if ancestor.Code != 0 {
 			continue
 		}
-		root := certProcess(certPID(c.PID.String()), false)
+		root := certProcess(certPID(c.PID.String()))
 		if root == 0 {
 			continue
 		}

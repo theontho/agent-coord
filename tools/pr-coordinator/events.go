@@ -792,16 +792,6 @@ func eventsCollectSupervisorIdle(ctx context.Context, key, since string) error {
 	})
 }
 
-// eventsSleep waits d unless ctx ends first.
-func eventsSleep(ctx context.Context, d time.Duration) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-app.Clock.After(d):
-		return nil
-	}
-}
-
 // eventsInterruptible returns a context that an interrupt cancels; the
 // commands then exit with status 130.
 func eventsInterruptible() (context.Context, context.CancelFunc) {
@@ -836,7 +826,7 @@ func eventsCollectMain(args []string) int {
 		if *once {
 			return 0
 		}
-		if eventsSleep(ctx, interval) != nil {
+		if sleepContext(ctx, interval) != nil {
 			return 130
 		}
 	}
@@ -1072,7 +1062,7 @@ func eventsWaitForEvents(ctx context.Context, consumer string, asJSON bool, inte
 			}
 			// The collector service (or another legacy waiter) owns detection.
 		}
-		if err := eventsSleep(ctx, time.Second); err != nil {
+		if err := sleepContext(ctx, time.Second); err != nil {
 			return err
 		}
 	}

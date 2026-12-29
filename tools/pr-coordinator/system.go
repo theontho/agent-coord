@@ -327,7 +327,6 @@ func runApp(ctx context.Context, a *App, args []string) int {
 	saved := saveGlobals()
 	defer saved.restore()
 	app = a
-	resetInvocationState()
 	return runMain(ctx, args)
 }
 
@@ -343,9 +342,6 @@ func saveGlobals() globals {
 func (g globals) restore() {
 	app, P = g.app, g.project
 }
-
-// resetInvocationState clears per-process caches for a new invocation.
-func resetInvocationState() {}
 
 // flushStdout flushes standard output when it is a file.
 func flushStdout() {

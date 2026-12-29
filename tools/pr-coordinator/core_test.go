@@ -258,6 +258,18 @@ func TestStateCommandsAndUsageErrors(t *testing.T) {
 	}
 }
 
+func TestMachineCommandPersistsAcrossRefresh(t *testing.T) {
+	c := NewFixture(t)
+	c.Command("machine", "--os", "linux", "--task", "testing #9", "box1", "busy")
+	c.Command("log", "after machine update")
+	saved := readJSONFile[state.State](t, c.DataPath("state.json"))
+	if len(saved.Machines) != 1 || saved.Machines[0].Name != "box1" ||
+		saved.Machines[0].Status != "busy" || saved.Machines[0].OS != "linux" ||
+		saved.Machines[0].Task != "testing #9" {
+		t.Fatalf("machines = %+v", saved.Machines)
+	}
+}
+
 func TestFormattingHelpers(t *testing.T) {
 	t.Parallel()
 	if got := queryString([2]string{"q", "a b/c"}, [2]string{"n", "2"}); got != "q=a+b%2Fc&n=2" {

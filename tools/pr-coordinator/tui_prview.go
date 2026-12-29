@@ -10,9 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -84,13 +82,6 @@ func tuiRetryLogCandidates(dataDir string, notes ...string) (insideDir []string,
 		}
 	}
 	return insideDir, outsideDir
-}
-
-// tuiDiscoverPRLogs finds all certification, retry, and stack-merge logs in
-// <dataDir>/logs/ associated with prNum, sorted newest-first by mtime.
-func tuiDiscoverPRLogs(dataDir string, prNum int, notes ...string) []tuiLogFile {
-	logs, _ := tuiDiscoverPRLogsWithErr(dataDir, prNum, notes...)
-	return logs
 }
 
 // tuiDiscoverPRLogsWithErr discovers PR logs and also returns any non-ErrNotExist
@@ -384,40 +375,6 @@ func tuiFormatBytes(n int64) string {
 	}
 }
 
-func tuiFormatDurShort(sec int) string {
-	if sec < 0 {
-		sec = 0
-	}
-	if sec < 60 {
-		return fmt.Sprintf("%ds", sec)
-	}
-	if sec < 3600 {
-		return fmt.Sprintf("%dm", sec/60)
-	}
-	h := sec / 3600
-	m := (sec % 3600) / 60
-	if m == 0 {
-		return fmt.Sprintf("%dh", h)
-	}
-	return fmt.Sprintf("%dh%dm", h, m)
-}
-
-// RenderFullScreenPRView renders the full-screen PR & Certification Detail +
-// Bounded Live Log Tail view. It always returns exactly height lines.
-func RenderFullScreenPRView(
-	pr tuiPRRow,
-	dataDir string,
-	logs []tuiLogFile,
-	logIdx int,
-	tail *tuiLogTail,
-	follow bool,
-	logScroll *int,
-	width, height int,
-	pal tuiPalette,
-) []string {
-	return RenderFullScreenPRViewWithLogErr(pr, dataDir, logs, logIdx, tail, "", follow, logScroll, width, height, pal)
-}
-
 // RenderFullScreenPRViewWithLogErr renders the full-screen PR view, surfacing
 // any non-ErrNotExist error from reading <dataDir>/logs/ instead of a fake empty state.
 func RenderFullScreenPRViewWithLogErr(
@@ -692,7 +649,7 @@ func RenderFullScreenPRViewWithLogErr(
 			if len(phaseOrder) > 0 || len(lc.Waste) > 0 {
 				var parts []string
 				for _, ph := range phaseOrder {
-					parts = append(parts, fmt.Sprintf("%s:%s", ph, tuiFormatDurShort(phaseDur[ph])))
+					parts = append(parts, fmt.Sprintf("%s:%s", ph, tuiFormatAge(int64(phaseDur[ph]))))
 				}
 				if len(lc.Waste) > 0 {
 					parts = append(parts, fmt.Sprintf("%swaste:%d%s", pal.yellow, len(lc.Waste), pal.reset))
@@ -831,7 +788,3 @@ func RenderFullScreenPRViewWithLogErr(
 	}
 	return lines
 }
-
-// Helper to keep slices import used cleanly if needed in future expansions.
-var _ = slices.Contains[[]string, string]
-var _ = strconv.Itoa

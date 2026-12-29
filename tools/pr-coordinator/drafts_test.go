@@ -492,3 +492,46 @@ func TestIssue37RearmsABlockedTrainEntryAtThePublishedHead(t *testing.T) {
 		t.Fatalf("train %+v, want %+v", got, row)
 	}
 }
+
+func TestDraftsRunningCertsVerifiesProcessIdentity(t *testing.T) {
+	c := NewFixture(t)
+	head := strings.Repeat("e", 40)
+	if err := os.MkdirAll(c.DataPath("locks"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Patch(t, &P, p)
+	Patch(t, &app, &App{
+		Stdin: strings.NewReader(""), Stdout: os.Stdout, Stderr: os.Stderr,
+		Environ: c.Env, Runner: c.Runner, Clock: c.Clock, Executable: "pr-coord",
+	})
+	c.WriteJSON(c.DataPath("state.json"), state.State{
+		Certs: []state.Cert{{
+			PR: 7, SHA: head, Status: "running",
+			PID: state.NumberID(os.Getpid()),
+		}},
+	})
+	psOut := "sleep 60\n"
+	c.Handle("ps", func(inv *Invocation) int {
+		inv.Printf("%s", psOut)
+		return 0
+	})
+	running, err := draftsRunningCerts(7, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if running {
+		t.Fatal("unrelated live process with reused PID falsely treated as running cert")
+	}
+	psOut = "pr-coord --project " + P.Name + " cert-pr 7\n"
+	running, err = draftsRunningCerts(7, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !running {
+		t.Fatal("live cert-pr process not detected as running")
+	}
+}

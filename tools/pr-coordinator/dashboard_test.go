@@ -280,8 +280,6 @@ var (
 func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 	c := NewFixture(t)
 	agentsDashboardData(c)
-	root := t.TempDir()
-	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), "")
 	server := agentsStartDashboard(c)
 	get := func(path string) agentsResponse {
 		r := server.do(t, "GET", path, "", -1)
@@ -389,8 +387,6 @@ func TestDashboardServesPagesFromSnapshots(t *testing.T) {
 
 func TestDashboardServesAnEmptyDataDirectory(t *testing.T) {
 	c := NewFixture(t)
-	root := t.TempDir()
-	WithProject(t, DefaultConfig(filepath.Join(root, "checkout"), root), "")
 	os.MkdirAll(c.Data, 0o700)
 	server := agentsStartDashboard(c)
 	page := server.do(t, "GET", "/", "", -1)

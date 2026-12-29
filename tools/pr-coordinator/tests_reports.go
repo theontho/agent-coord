@@ -23,6 +23,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -2575,8 +2576,8 @@ func (tp *testsPolicy) scanHostReports(ctx context.Context, host *config.Host, a
 			pr = *s.PR
 		}
 		reports = append(reports, junitReport{
-			ID:     fmt.Sprintf("%s:%s:%s", host.Key, s.File, formatMtime(s.At)),
-			Run:    fmt.Sprintf("%s:%s:%d", host.Key, parentDir(s.File), int64(math.Floor(s.At/60))),
+			ID:     fmt.Sprintf("%s:%s:%s", host.Key, s.File, FormatFloat(s.At, -1)),
+			Run:    fmt.Sprintf("%s:%s:%d", host.Key, path.Dir(s.File), int64(math.Floor(s.At/60))),
 			Source: host.Key, Stage: "local", Lane: s.Lane, SHA: s.SHA, ObservedSHA: s.SHA, PR: pr,
 			At:    isoSeconds(time.Unix(int64(math.Floor(s.At)), 0).UTC()),
 			Tests: tests,
@@ -2584,10 +2585,6 @@ func (tp *testsPolicy) scanHostReports(ctx context.Context, host *config.Host, a
 	}
 	return reports, status, nil
 }
-
-// formatMtime writes a scanner's modification time in report IDs (the
-// shortest decimal that reads back to the same value).
-func formatMtime(at float64) string { return strconv.FormatFloat(at, 'f', -1, 64) }
 
 // ---- refresh ----
 
@@ -2744,14 +2741,12 @@ home = Path.home()
 after, limit, max_xml = map(int, sys.argv[1:4])
 opts = json.loads(sys.argv[4])
 import glob
-from collections import Counter
 def paths(patterns):
     return list(dict.fromkeys(Path(path) for pattern in patterns for path in glob.glob(os.path.expanduser(pattern))))
 certs = paths(opts.get("cert_worktrees", []))
 others = paths(opts.get("rt_worktrees", []))
 reports, logs, layers = [], 0, []
 for wt in certs + others:
-    out = wt / "out"
     if wt in certs:
         for log in wt.glob(opts.get("cert_log", "out/certify/*/*/run.log")):
             at = log.stat().st_mtime

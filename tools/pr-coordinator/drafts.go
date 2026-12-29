@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/theontho/agent-coord/tools/pr-coordinator/internal/state"
@@ -191,7 +190,7 @@ func draftsRunningCerts(pr int, head string) (bool, error) {
 	}
 	release()
 	if marker := loadDraftMarker(pr); marker.Head == head && marker.RouteAttempt != nil &&
-		certProcess(marker.RouteAttempt.PID, false) != 0 {
+		certProcess(marker.RouteAttempt.PID) != 0 {
 		return true, nil
 	}
 	s, err := loadState()
@@ -203,14 +202,7 @@ func draftsRunningCerts(pr int, head string) (bool, error) {
 			continue
 		}
 		pid := certPID(c.PID.String())
-		if pid <= 0 {
-			continue
-		}
-		proc, err := os.FindProcess(pid)
-		if err != nil {
-			continue
-		}
-		if err := proc.Signal(syscall.Signal(0)); err == nil || errors.Is(err, syscall.EPERM) {
+		if certProcess(pid) != 0 {
 			return true, nil
 		}
 	}
@@ -500,7 +492,7 @@ func draftsRequestMissing(ctx context.Context, pr int, head string, result Draft
 	}
 	requestCert := false
 	if base != nil {
-		requestCert = certPolicyPlanOutcome(pr, head, *base) == "" && attempt.Requests < 2 && certProcess(attempt.PID, false) == 0
+		requestCert = certPolicyPlanOutcome(pr, head, *base) == "" && attempt.Requests < 2 && certProcess(attempt.PID) == 0
 	} else {
 		requestCert = requestDefault || (len(targets) > 0 && !requestedSet["*"])
 	}

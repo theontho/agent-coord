@@ -171,6 +171,38 @@ func TestWorktreeCleanSkipsUnsafeAndArchivesOnApply(t *testing.T) {
 	}
 }
 
+func TestWorktreeCleanInboundLinkIgnoresSymlinkedSubdir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require elevation on Windows")
+	}
+	c := NewFixture(t)
+	p, err := NewProject(c.Project, ProjectOpts{ConfigFile: c.Config, DataDir: c.Data, ReadConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Patch(t, &P, p)
+	wtTarget := filepath.Join(c.Root, "wt-target")
+	wtOther := filepath.Join(c.Root, "wt-other")
+	extDir := filepath.Join(c.Root, "external")
+	for _, d := range []string{wtTarget, filepath.Join(wtOther, "sub"), extDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targetFile := filepath.Join(wtTarget, "data.txt")
+	c.WriteFile(targetFile, "ok")
+	if err := os.Symlink(targetFile, filepath.Join(extDir, "inbound.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinked directory at child depth (wtOther/sub/linkdir -> extDir) must not be traversed.
+	if err := os.Symlink(extDir, filepath.Join(wtOther, "sub", "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if got := wtCleanInboundLink(wtTarget, []string{wtOther}); got != "" {
+		t.Fatalf("wtCleanInboundLink traversed symlinked child directory: %q", got)
+	}
+}
+
 func TestLoopsHeadlineAndCollectCycle(t *testing.T) {
 	c := NewFixture(t)
 	if err := os.MkdirAll(c.Checkout, 0o755); err != nil {

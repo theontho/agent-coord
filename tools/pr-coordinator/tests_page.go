@@ -300,29 +300,81 @@ func (pg *testsPage) stageIndex(key string) int {
 	return len(pg.tp.stages)
 }
 
+type testsPageFileStamp struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+	Mtime  int64  `json:"mtime"`
+	Size   int64  `json:"size"`
+}
+
+func testsPageStat(path string) testsPageFileStamp {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return testsPageFileStamp{Path: path}
+	}
+	return testsPageFileStamp{Path: path, Exists: true, Mtime: fi.ModTime().UnixNano(), Size: fi.Size()}
+}
+
+func testsPageCacheKeyForProject() (string, bool) {
+	wfFiles, err := globPaths(P.Checkout, P.Cfg.Tests.WorkflowGlob)
+	if err != nil {
+		return "", false
+	}
+	slices.Sort(wfFiles)
+	wfs := make([]testsPageFileStamp, len(wfFiles))
+	for i, f := range wfFiles {
+		wfs[i] = testsPageStat(f)
+	}
+	raw, err := json.Marshal(struct {
+		Repo      string               `json:"repo"`
+		Web       string               `json:"web"`
+		Data      string               `json:"data"`
+		Checkout  string               `json:"checkout"`
+		Base      string               `json:"base"`
+		Tests     any                  `json:"tests"`
+		Inventory testsPageFileStamp   `json:"inventory"`
+		Workflows []testsPageFileStamp `json:"workflows"`
+	}{
+		Repo:      P.Repo,
+		Web:       P.Web,
+		Data:      P.Data,
+		Checkout:  P.Checkout,
+		Base:      P.Base,
+		Tests:     P.Cfg.Tests,
+		Inventory: testsPageStat(testsInventoryCache()),
+		Workflows: wfs,
+	})
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
 var (
-	testsPageMu      sync.Mutex
-	testsPageVersion int64 = -1
-	testsPageHTML    string
+	testsPageMu       sync.Mutex
+	testsPageCacheKey string
+	testsPageCached   bool
+	testsPageHTML     string
 )
 
-// testsPagePage renders the current snapshot, cached until the snapshot
-// file changes.
+// testsPagePage renders the current snapshot, cached until the snapshot,
+// project, config, or workflow files change.
 func testsPagePage() (string, error) {
-	var version int64
-	if fi, err := os.Stat(testsInventoryCache()); err == nil {
-		version = fi.ModTime().UnixNano()
-	}
+	key, cacheable := testsPageCacheKeyForProject()
 	testsPageMu.Lock()
 	defer testsPageMu.Unlock()
-	if version == testsPageVersion {
+	if cacheable && testsPageCached && key == testsPageCacheKey {
 		return testsPageHTML, nil
 	}
 	page, err := renderTestsPage()
 	if err != nil {
 		return "", err
 	}
-	testsPageVersion, testsPageHTML = version, page
+	if cacheable {
+		testsPageCacheKey, testsPageCached, testsPageHTML = key, true, page
+	} else {
+		testsPageCacheKey, testsPageCached, testsPageHTML = "", false, ""
+	}
 	return page, nil
 }
 

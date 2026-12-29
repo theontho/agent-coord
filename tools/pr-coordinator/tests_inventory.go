@@ -15,7 +15,6 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1016,9 +1015,6 @@ func relativeInside(p, base string) (string, bool) {
 	}
 	return filepath.ToSlash(rel), true
 }
-
-// parentDir is the slash-separated parent of a path.
-func parentDir(p string) string { return path.Dir(p) }
 
 // sumFloats adds values.
 func sumFloats(values []float64) float64 {

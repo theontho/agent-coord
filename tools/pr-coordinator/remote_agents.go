@@ -257,7 +257,7 @@ umask 077
 ` + working + ` || true
 ` + ShlexJoin(agent) + ` -p "$(cat "$dir/prompt.md")" > "$dir/output.log" 2>&1
 rc=$?
-printf 'EXIT %s\\n' "$rc" >> "$dir/output.log"
+printf 'EXIT %s\n' "$rc" >> "$dir/output.log"
 ` + report + ` "remote agent exited $rc; log $dir/output.log on $(hostname)" ` + ShlexJoin([]string{name, "done"}) + ` || true
 exit "$rc"
 `

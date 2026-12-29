@@ -905,6 +905,9 @@ func TestPosixHostsKeepTheTmuxLaunch(t *testing.T) {
 	if !strings.Contains(files["run.sh"], `claude --model m -p "$(cat "$dir/prompt.md")"`) {
 		t.Fatal(files["run.sh"])
 	}
+	if !strings.Contains(files["run.sh"], "printf 'EXIT %s\\n' \"$rc\" >> \"$dir/output.log\"\n") || strings.Contains(files["run.sh"], `\\n`) {
+		t.Fatalf("unexpected EXIT line in run.sh:\n%s", files["run.sh"])
+	}
 	if files["prompt.md"] != "\ufeffFix \"it\" & $(rm) %PATH% — café\n" {
 		t.Fatalf("%q", files["prompt.md"])
 	}
