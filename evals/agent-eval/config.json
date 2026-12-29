@@ -1,0 +1,13 @@
+{
+  "repo_root": "../..",
+  "agents_md": "AGENTS.md",
+  "skills_dirs": [
+    ".agents/skills"
+  ],
+  "tool_paths": [],
+  "default_model": "gemini-4-carbon-high",
+  "default_workers": 4,
+  "print_timeout": "240s",
+  "system_overlay": "system_overlay.md",
+  "results_dir": "results"
+}
