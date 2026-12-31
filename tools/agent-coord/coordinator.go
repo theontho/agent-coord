@@ -136,34 +136,36 @@ type Coordinator struct {
 
 	stateFile, historyFile, jobsDir, tmpRoot string
 
-	measure        func() Sample
-	capacity       func() (float64, int64)
-	customCapacity bool
-	footprint      func(pid int) int64
-	cpuSeconds     func(pid int) (float64, bool)
-	treePIDs       func(pid int) []int
-	scopeMemory    func(pid int) (int64, *int64, bool)
-	gpuSample      func() (float64, bool)
-	commandGuard   CommandGuard
-	leaseCgroups   func(pid int, managed bool) map[string]bool
-	cgroupStats    func(group string) map[string]int64
-	gpuStats       func() (float64, int64, bool)
-	diskFree       func(mount string) int64
-	walks          *walkCache // shares one tree walk per lease per tick (real hooks only)
-	realTrees      bool       // treePIDs is the platform's: Tick may use walks for it
+	measure           func() Sample
+	capacity          func() (float64, int64)
+	customCapacity    bool
+	footprint         func(pid int) int64
+	cpuSeconds        func(pid int) (float64, bool)
+	treePIDs          func(pid int) []int
+	scopeMemory       func(pid int) (int64, *int64, bool)
+	gpuSample         func() (float64, bool)
+	commandGuard      CommandGuard
+	leaseCgroups      func(pid int, managed bool) map[string]bool
+	cgroupStats       func(group string) map[string]int64
+	gpuStats          func() (float64, int64, bool)
+	diskFree          func(mount string) int64
+	diskProbeTimedOut func(mount string) bool
+	walks             *walkCache // shares one tree walk per lease per tick (real hooks only)
+	realTrees         bool       // treePIDs is the platform's: Tick may use walks for it
 
 	// Process hooks (tests replace them).
-	alive         func(pid int) bool
-	processStart  func(pid int) string
-	signalProcess func(pid int, start string, sig os.Signal, scope string)
-	unitPID       func(name string) int
-	readPidfile   func(path string) int
-	mountOf       func(path string) string
-	privateTmp    func(leaseID, root string) string
-	loadAverage   func() []float64
-	now           func() float64
-	mono          func() float64
-	stderr        func(format string, args ...any)
+	alive           func(pid int) bool
+	processStart    func(pid int) string
+	signalProcess   func(pid int, start string, sig os.Signal, scope string)
+	unitPID         func(name string) int
+	readPidfile     func(path string) int
+	mountOf         func(path string) string
+	mountOfTimedOut func(path string) bool
+	privateTmp      func(leaseID, root string) string
+	loadAverage     func() []float64
+	now             func() float64
+	mono            func() float64
+	stderr          func(format string, args ...any)
 
 	measuredMem   bool
 	learnedCPU    bool
@@ -570,7 +572,10 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	}
 	if c.resizeAsync {
 		// The service never waits for a mount with its lock held.
-		c.diskFree, c.mountOf = newMountProbe(c.diskFree).free, boundedMountOf(c.mountOf)
+		dp := newMountProbe(c.diskFree)
+		mp := newMountOfProbe(c.mountOf)
+		c.diskFree, c.diskProbeTimedOut = dp.free, dp.timedOut
+		c.mountOf, c.mountOfTimedOut = mp.lookup, mp.timedOut
 	}
 	if c.now == nil {
 		c.now = wallClock

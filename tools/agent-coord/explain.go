@@ -94,10 +94,20 @@ func (c *Coordinator) explainRules(req *Lease) []Rule {
 		rules = append(rules, rule)
 	}
 	for _, mount := range sortedKeys(req.Disk) {
-		free := c.diskFree(mount) - c.reservedDisk(mount) - DiskMargin
-		rule := Rule{Rule: "disk:" + mount, OK: req.Disk[mount] <= free,
-			Detail: fmt.Sprintf("need %s, %s free on %s after reservations and a %s margin",
-				human(float64(req.Disk[mount])), human(float64(max(free, 0))), mount, human(float64(DiskMargin)))}
+		read := c.diskFree(mount)
+		var rule Rule
+		if read <= 0 && req.Disk[mount] > 0 {
+			detail := fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
+			if c.diskProbeTimedOut != nil && c.diskProbeTimedOut(mount) {
+				detail = fmt.Sprintf("free space on %s cannot be read (probe timed out after %s; slow I/O or a hung mount?)", mount, MountTimeout)
+			}
+			rule = Rule{Rule: "disk:" + mount, OK: false, Detail: detail}
+		} else {
+			free := read - c.reservedDisk(mount) - DiskMargin
+			rule = Rule{Rule: "disk:" + mount, OK: req.Disk[mount] <= free,
+				Detail: fmt.Sprintf("need %s, %s free on %s after reservations and a %s margin",
+					human(float64(req.Disk[mount])), human(float64(max(free, 0))), mount, human(float64(DiskMargin)))}
+		}
 		if !rule.OK {
 			for _, x := range c.State.Leases {
 				if x.Disk[mount] > 0 {

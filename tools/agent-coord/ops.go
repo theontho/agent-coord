@@ -307,9 +307,12 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	for path, size := range sizeMap(req["disk"]) {
 		mount := c.mountOf(path)
 		if mount == "" {
+			if c.mountOfTimedOut != nil && c.mountOfTimedOut(path) {
+				return errorReply("--disk %s: path probe timed out after %s (slow I/O or a hung mount?)", path, MountTimeout)
+			}
 			return errorReply("--disk %s: the path does not respond (a hung mount?)", path)
 		}
-		disk[mount] = size
+		disk[mount] += size
 	}
 	var diskSlotSize int64
 	if truthy(req["disk_slot_size"]) {
