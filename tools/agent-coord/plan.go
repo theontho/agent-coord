@@ -35,6 +35,7 @@ type planJob struct {
 	headroom  float64
 	exclusive bool
 	lease     bool // a holder or planned request, not a timed lock
+	wsl       bool
 	locks     []string
 	disk      map[string]int64
 	source    string
@@ -48,8 +49,10 @@ type planner struct {
 	mem              int64
 	outsideCores     float64
 	outsideMem       int64
+	wslVMMem         int64
 	usedCores        float64
 	usedMem          int64
+	usedWSLMem       int64
 	exclusive        int
 	leases           int // holders and planned requests running
 	locks            map[string]int
@@ -69,7 +72,7 @@ func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
 	now := c.now()
 	cores, mem := c.capacity()
 	p := &planner{c: c, now: now, at: now, cores: cores, mem: mem,
-		outsideCores: c.unleased() + c.vmCores(), outsideMem: c.vmMem(),
+		outsideCores: c.unleased() + c.vmCores(), outsideMem: c.otherVMMem(), wslVMMem: c.wslVMMemTotal(),
 		jobs:       make([]planJob, 0, len(c.State.Leases)+queueLen),
 		lastSource: "now", window: c.planWindow()}
 	for _, x := range c.State.Leases {
@@ -79,7 +82,7 @@ func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
 			source = "corrected"
 		}
 		p.add(planJob{end: end, cores: c.cpuClaim(x), mem: c.memClaim(x), headroom: x.Headroom,
-			exclusive: x.Exclusive, lease: true, locks: c.slotNames(x), disk: x.Disk, source: source})
+			exclusive: x.Exclusive, lease: true, wsl: c.isWSLLease(x), locks: c.slotNames(x), disk: x.Disk, source: source})
 	}
 	if len(c.State.Cooling) > 0 || len(c.State.SlotCooling) > 0 {
 		cooling := make(map[string]bool, len(c.State.Cooling)+len(c.State.SlotCooling))
@@ -156,6 +159,9 @@ func (p *planner) add(j planJob) {
 	}
 	p.usedCores += j.cores
 	p.usedMem += j.mem
+	if j.wsl {
+		p.usedWSLMem += j.mem
+	}
 	if j.exclusive {
 		p.exclusive++
 	}
@@ -198,6 +204,9 @@ func (p *planner) advance() bool {
 		}
 		p.usedCores -= j.cores
 		p.usedMem -= j.mem
+		if j.wsl {
+			p.usedWSLMem -= j.mem
+		}
 		if j.exclusive {
 			p.exclusive--
 		}
@@ -292,10 +301,16 @@ func (p *planner) fits(req *Lease, empty bool) bool {
 		return false
 	}
 	memNeed := c.memClaim(req)
-	if req.WSL {
-		memNeed -= min(memNeed, c.unleasedWSLMem())
+	usedWSL := p.usedWSLMem
+	if empty {
+		usedWSL = 0
 	}
-	return p.outsideMem+usedMem+memNeed <= p.mem
+	totalWSL := usedWSL
+	if req.WSL {
+		totalWSL += memNeed
+	}
+	unleasedWSL := max(0, p.wslVMMem-totalWSL)
+	return p.outsideMem+unleasedWSL+usedMem+memNeed <= p.mem
 }
 
 // place finds req's start (no earlier than the clock) and adds it to the plan.
@@ -342,7 +357,7 @@ func (p *planner) place(req *Lease, pinned *float64) Planned {
 	start = p.at
 	expect := expectOf(req)
 	p.add(planJob{end: p.c.bucket(start + expect), cores: p.c.cpuNeed(req), mem: p.c.memClaim(req), headroom: req.Headroom,
-		exclusive: req.Exclusive, lease: true, locks: p.c.slotNames(req), disk: req.Disk, source: req.ExpectSource})
+		exclusive: req.Exclusive, lease: true, wsl: req.WSL, locks: p.c.slotNames(req), disk: req.Disk, source: req.ExpectSource})
 	return Planned{Start: start, Known: true, Source: source}
 }
 

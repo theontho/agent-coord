@@ -697,7 +697,7 @@ func detachedRun(a *Args, command []string) error {
 	for _, f := range []struct {
 		on   bool
 		name string
-	}{{a.IO, "io"}, {a.Exclusive, "exclusive"}, {a.ExclusiveMemory, "exclusive-memory"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
+	}{{a.IO, "io"}, {a.WSL || (goos == "windows" && isWSLCommand(command)), "wsl"}, {a.Exclusive, "exclusive"}, {a.ExclusiveMemory, "exclusive-memory"}, {a.AllowArchive, "allow-archive"}, {a.Reserve, "reserve"},
 		{a.SharedTmp, "shared-tmp"}, {a.CoreDumps, "core-dumps"}, {a.Jobserver, "jobserver"}, {a.Idle, "idle"}} {
 		if f.on {
 			worker = append(worker, "--"+f.name)

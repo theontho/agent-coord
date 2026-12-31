@@ -202,7 +202,8 @@ func TestMultipleWSLLeasesSplitVMResourcesWithoutDoubleCounting(t *testing.T) {
 	f.c.Tick()
 
 	id1, id2 := l1["id"].(string), l2["id"].(string)
-	assertEq(t, f.c.memUse[id1]+f.c.memUse[id2], int64(12*GiB))
+	assertEq(t, f.c.memUse[id1], int64(6*GiB))
+	assertEq(t, f.c.memUse[id2], int64(6*GiB))
 	_, usedMem := f.c.usage(nil)
 	assertEq(t, usedMem, int64(16*GiB))
 	if f.c.wslLeaseCPU[id1] <= 0 || f.c.wslLeaseCPU[id2] <= 0 {
@@ -250,4 +251,65 @@ func TestWSLRuntimeTreeDetection(t *testing.T) {
 	}
 	assertEq(t, f.c.memUse[id], int64(10*GiB))
 	assertEq(t, len(f.c.vmsUnleased()), 0)
+}
+
+func TestWSLMeasuredMemOfEndingSubsetUsesAllActiveShares(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.c.capacity = func() (float64, int64) { return 8, 24 * GiB }
+	f.c.footprint = func(int) int64 { return 0 }
+	f.vms = []VM{{PID: 9907, Name: "wsl", Cores: 1.0, Mem: 12 * GiB}}
+	f.c.Tick()
+
+	l1 := f.ask(1, m("agent", "a", "mem", gib(8), "label", "wsl-1", "wsl", true))
+	l2 := f.ask(1, m("agent", "b", "mem", gib(8), "label", "wsl-2", "wsl", true))
+	assertEq(t, l1["state"], any("granted"))
+	assertEq(t, l2["state"], any("granted"))
+
+	// Ending only l1 must credit l1's proportional share (6 GiB), not all 12 GiB (capped at 8 GiB).
+	got := f.c.measuredMemOf([]*Lease{f.c.State.Leases[0]})
+	assertEq(t, got[l1["id"].(string)], int64(6*GiB))
+}
+
+func TestWSLProjectedFitPreservesRetainedVMMemory(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.c.capacity = func() (float64, int64) { return 8, 16 * GiB }
+	f.available = 8 * GiB
+	f.c.footprint = func(int) int64 { return 0 }
+	f.vms = []VM{{PID: 9908, Name: "wsl", Cores: 1.0, Mem: 12 * GiB}}
+
+	wslLease := f.ask(1, m("agent", "a", "mem", gib(16), "label", "wsl-hold", "wsl", true))
+	assertEq(t, wslLease["state"], any("granted"))
+	f.c.Tick()
+
+	holder := f.c.State.Leases[0]
+	// When the sole WSL holder ends, vmmemWSL still retains 12 GiB, so a 12 GiB non-WSL
+	// job cannot fit beside the retained VM on a 16 GiB host.
+	nonWSL := &Lease{ID: "Q1", Agent: "b", Cores: 1, Mem: 12 * GiB}
+	assertEq(t, f.c.projectedFit(nonWSL, []*Lease{holder}, nil), false)
+
+	// A 15 GiB WSL job can absorb the 12 GiB retained VM and needs only 3 GiB more.
+	wslNext := &Lease{ID: "Q2", Agent: "b", Cores: 1, Mem: 15 * GiB, WSL: true}
+	assertEq(t, f.c.projectedFit(wslNext, []*Lease{holder}, nil), true)
+}
+
+func TestWSLPlannerTracksAbsorbedVMMemory(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	now := 1_700_000_000.0
+	f.clock.freeze(now)
+	f.c.capacity = func() (float64, int64) { return 8, 16 * GiB }
+	f.vms = []VM{{PID: 9909, Name: "wsl", Cores: 0, Mem: 12 * GiB}}
+	f.c.Tick()
+
+	q1 := &Lease{ID: "Q1", Agent: "a", Cores: 1, Mem: 15 * GiB, WSL: true, Expect: 600}
+	q2 := &Lease{ID: "Q2", Agent: "b", Cores: 1, Mem: 1 * GiB, Expect: 60}
+	plan := f.c.planLine([]*Lease{q1, q2})
+	if !plan[q1].Known || plan[q1].Start != now {
+		t.Fatalf("expected Q1 (15 GiB WSL) to plan immediately at %v, got %+v", now, plan[q1])
+	}
+	if !plan[q2].Known || plan[q2].Start != now {
+		t.Fatalf("expected Q2 (1 GiB host) to plan immediately at %v alongside absorbed VM, got %+v", now, plan[q2])
+	}
 }

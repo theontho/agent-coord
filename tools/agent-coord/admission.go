@@ -40,6 +40,23 @@ func (c *Coordinator) wslVMMemTotal() int64 {
 	return sum
 }
 
+func (c *Coordinator) otherVMMem() int64 {
+	if len(c.vms) == 0 {
+		return 0
+	}
+	held := make(map[int]bool, len(c.State.Leases))
+	for _, x := range c.State.Leases {
+		held[x.PID] = true
+	}
+	var sum int64
+	for _, vm := range c.vms {
+		if !held[vm.PID] && !isWSLVM(vm) {
+			sum += vm.Mem
+		}
+	}
+	return sum
+}
+
 func (c *Coordinator) wslMemShares(leases []*Lease) map[string]int64 {
 	total := c.wslVMMemTotal()
 	if total <= 0 {
@@ -62,7 +79,8 @@ func (c *Coordinator) wslMemShares(leases []*Lease) map[string]int64 {
 		if i == len(wsl)-1 {
 			out[x.ID] = rem
 		} else {
-			share := total * max(x.Mem, 1) / weightSum
+			share := int64(math.Round(float64(total) * float64(max(x.Mem, 1)) / float64(weightSum)))
+			share = min(rem, max(int64(0), share))
 			out[x.ID] = share
 			rem -= share
 		}
@@ -313,7 +331,7 @@ func (c *Coordinator) fitsAt(x *Lease, mem int64) bool {
 // multiple leases.
 func (c *Coordinator) measuredMemOf(leases []*Lease) map[string]int64 {
 	remaining, out := map[int]int64{}, map[string]int64{}
-	wslShares := c.wslMemShares(leases)
+	wslShares := c.wslMemShares(c.State.Leases)
 	for _, x := range leases {
 		budget, ok := remaining[x.PID]
 		if !ok {

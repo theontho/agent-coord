@@ -534,6 +534,8 @@ type leaseSnapshot struct {
 	eps            float64
 	vmCores        float64
 	vmMem          int64
+	otherVMMem     int64
+	wslVMMemTotal  int64
 	unleasedWSLMem int64
 	outside        float64 // unleased() + vmCores()
 	netBusy        float64 // netBusy(nil)
@@ -548,8 +550,10 @@ type leaseSnapshot struct {
 	leaseCPUClaim          []float64
 	leaseReserved          []float64
 	leaseIO                []bool
+	leaseWSL               []bool
 	leaseOutOfBusy         []bool
 	leaseFootprint         []int64
+	leaseOwnFootprint      []int64
 	leaseHeadroom          []float64
 	overdueHolders         []*Lease
 	totalMemClaim          int64
@@ -667,6 +671,8 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 	now := c.now()
 	vmCores := c.vmCores()
 	vmMem := c.vmMem()
+	otherVMMem := c.otherVMMem()
+	wslVMMemTotal := c.wslVMMemTotal()
 	unleasedWSLMem := c.unleasedWSLMem()
 	counted := c.countedOnce()
 	warmingOnce := c.warmingOnceWith(counted, now)
@@ -686,28 +692,32 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		footprints = c.measuredMemOf(leases)
 	}
 	s := &leaseSnapshot{
-		now:            now,
-		cores:          cores,
-		mem:            mem,
-		eps:            c.eps(),
-		vmCores:        vmCores,
-		vmMem:          vmMem,
-		unleasedWSLMem: unleasedWSLMem,
-		outside:        c.unleasedWith(counted, outerOf, vmCores) + vmCores,
-		netBusy:        c.netBusyWith(nil, counted, warmingOnce, outerOf, vmCores),
-		available:      c.available,
-		measuredMem:    c.measuredMem,
-		footprints:     footprints,
-		outOfBusy:      once,
-		leases:         leases,
-		leaseIdx:       make(map[*Lease]int, n),
-		leaseMemClaim:  make([]int64, n),
-		leaseCPUClaim:  make([]float64, n),
-		leaseReserved:  make([]float64, n),
-		leaseIO:        make([]bool, n),
-		leaseOutOfBusy: make([]bool, n),
-		leaseFootprint: make([]int64, n),
-		leaseHeadroom:  make([]float64, n),
+		now:               now,
+		cores:             cores,
+		mem:               mem,
+		eps:               c.eps(),
+		vmCores:           vmCores,
+		vmMem:             vmMem,
+		otherVMMem:        otherVMMem,
+		wslVMMemTotal:     wslVMMemTotal,
+		unleasedWSLMem:    unleasedWSLMem,
+		outside:           c.unleasedWith(counted, outerOf, vmCores) + vmCores,
+		netBusy:           c.netBusyWith(nil, counted, warmingOnce, outerOf, vmCores),
+		available:         c.available,
+		measuredMem:       c.measuredMem,
+		footprints:        footprints,
+		outOfBusy:         once,
+		leases:            leases,
+		leaseIdx:          make(map[*Lease]int, n),
+		leaseMemClaim:     make([]int64, n),
+		leaseCPUClaim:     make([]float64, n),
+		leaseReserved:     make([]float64, n),
+		leaseIO:           make([]bool, n),
+		leaseWSL:          make([]bool, n),
+		leaseOutOfBusy:    make([]bool, n),
+		leaseFootprint:    make([]int64, n),
+		leaseOwnFootprint: make([]int64, n),
+		leaseHeadroom:     make([]float64, n),
 	}
 	for i, x := range leases {
 		s.leaseIdx[x] = i
@@ -716,6 +726,10 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		s.leaseMemClaim[i] = mc
 		s.leaseCPUClaim[i] = cc
 		s.leaseIO[i] = x.IO
+		s.leaseWSL[i] = c.isWSLLease(x)
+		if c.available != nil && s.leaseWSL[i] {
+			s.leaseOwnFootprint[i] = min(mc, c.footprintOf(x.PID))
+		}
 		oob := once[x.ID]
 		s.leaseOutOfBusy[i] = oob
 		s.leaseHeadroom[i] = x.Headroom
@@ -773,6 +787,10 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 }
 
 func (c *Coordinator) memRoomSnap(s *leaseSnapshot, extraDiscount int64, ending []*Lease, isEnding []bool) (int64, int64, bool) {
+	return c.memRoomSnapWithVMMem(s, extraDiscount, ending, isEnding, s.vmMem, false)
+}
+
+func (c *Coordinator) memRoomSnapWithVMMem(s *leaseSnapshot, extraDiscount int64, ending []*Lease, isEnding []bool, projVMMem int64, endingWSLNoFree bool) (int64, int64, bool) {
 	if !s.measuredMem || s.available == nil {
 		return 0, 0, false
 	}
@@ -804,7 +822,13 @@ func (c *Coordinator) memRoomSnap(s *leaseSnapshot, extraDiscount int64, ending 
 	} else {
 		for _, x := range ending {
 			if idx, ok := s.leaseIdx[x]; ok {
-				freed += s.leaseMemUse[idx]
+				if endingWSLNoFree && s.leaseWSL[idx] {
+					freed += min(s.leaseMemUse[idx], s.leaseOwnFootprint[idx])
+				} else {
+					freed += s.leaseMemUse[idx]
+				}
+			} else if endingWSLNoFree && c.isWSLLease(x) {
+				freed += min(c.footprintOf(x.PID), c.memClaim(x))
 			} else {
 				freed += min(c.memUse[x.ID], c.memClaim(x))
 			}
@@ -820,13 +844,13 @@ func (c *Coordinator) memRoomSnap(s *leaseSnapshot, extraDiscount int64, ending 
 	}
 	total := c.memTotal()
 	room := min(*s.available, total) + freed - growth - c.baseReserve() - c.memMargin(total, discount+extraDiscount)
-	sizes += s.vmMem
+	sizes += projVMMem
 	over := int64(MemOvercommit*float64(s.mem)) - sizes
 	return room, over, true
 }
 
-func (c *Coordinator) memFitsSnap(s *leaseSnapshot, need, extraDiscount int64, ending []*Lease, isEnding []bool) bool {
-	room, over, ok := c.memRoomSnap(s, extraDiscount, ending, isEnding)
+func (c *Coordinator) memFitsSnapWithVMMem(s *leaseSnapshot, need, extraDiscount int64, ending []*Lease, isEnding []bool, projVMMem int64, endingWSLNoFree bool) bool {
+	room, over, ok := c.memRoomSnapWithVMMem(s, extraDiscount, ending, isEnding, projVMMem, endingWSLNoFree)
 	return ok && need <= min(room, over)
 }
 
@@ -864,10 +888,15 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 		claims += c.memClaim(req)
 	}
 
-	var remMemClaims, remGrowth, freed int64
+	var remMemClaims, remWSLClaims, remGrowth, freed int64
 	var remIOUsed, remReservedCPU, remNotOnceCPU, remCPUClaims, headroom float64
 	if len(ending) == 0 {
 		remMemClaims = s.totalMemClaim
+		for i := 0; i < n; i++ {
+			if s.leaseWSL[i] {
+				remWSLClaims += s.leaseMemClaim[i]
+			}
+		}
 		remGrowth = s.totalGrowth
 		remIOUsed = s.totalIOUsed
 		remReservedCPU = s.totalReserved
@@ -878,9 +907,17 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 		if s.available != nil {
 			for _, x := range ending {
 				if idx, ok := s.leaseIdx[x]; ok {
-					freed += s.leaseFootprint[idx]
+					if s.leaseWSL[idx] {
+						freed += s.leaseOwnFootprint[idx]
+					} else {
+						freed += s.leaseFootprint[idx]
+					}
 				} else if s.footprints != nil {
-					freed += s.footprints[x.ID]
+					if c.isWSLLease(x) {
+						freed += min(c.footprintOf(x.PID), c.memClaim(x))
+					} else {
+						freed += s.footprints[x.ID]
+					}
 				}
 			}
 		}
@@ -890,6 +927,9 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 			}
 			mc := s.leaseMemClaim[i]
 			remMemClaims += mc
+			if s.leaseWSL[i] {
+				remWSLClaims += mc
+			}
 			if s.available != nil {
 				remGrowth += max(0, mc-s.leaseFootprint[i])
 			}
@@ -909,6 +949,9 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	}
 	claims += remMemClaims
 
+	projUnleasedWSL := max(0, s.wslVMMemTotal-remWSLClaims)
+	projVMMem := s.otherVMMem + projUnleasedWSL
+
 	var wslReqClaim, wslReqNeed int64
 	if head.WSL {
 		wslReqClaim += headMemClaim
@@ -918,17 +961,17 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 		wslReqClaim += c.memClaim(req)
 		wslReqNeed += c.memNeed(req)
 	}
-	claimCredit := min(wslReqClaim, s.unleasedWSLMem)
-	needCredit := min(wslReqNeed, s.unleasedWSLMem)
+	claimCredit := min(wslReqClaim, projUnleasedWSL)
+	needCredit := min(wslReqNeed, projUnleasedWSL)
 
 	newClaims := claims - remMemClaims - claimCredit
 	effClaims := claims - claimCredit
 	effNeed := need - needCredit
-	reserved := effClaims+s.vmMem <= s.mem
+	reserved := effClaims+projVMMem <= s.mem
 	if reserved && s.available != nil {
 		reserved = newClaims <= *s.available+freed-remGrowth-c.baseReserve()
 	}
-	if !reserved && !c.memFitsSnap(s, effNeed, max(0, newClaims-effNeed), ending, isEnding) {
+	if !reserved && !c.memFitsSnapWithVMMem(s, effNeed, max(0, newClaims-effNeed), ending, isEnding, projVMMem, true) {
 		return false
 	}
 
