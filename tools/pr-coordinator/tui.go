@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"os/signal"
@@ -43,6 +44,8 @@ const (
 	tuiTabIssues
 	tuiTabHosts
 	tuiTabEvents
+	tuiTabReports
+	tuiTabGraph
 	tuiTabCount
 )
 
@@ -52,6 +55,8 @@ var tuiTabNames = [tuiTabCount]string{
 	"Issues",
 	"Hosts",
 	"Events",
+	"Reports",
+	"Graph",
 }
 
 var tuiTabShort = [tuiTabCount]string{
@@ -60,6 +65,8 @@ var tuiTabShort = [tuiTabCount]string{
 	"Is",
 	"Ho",
 	"Ev",
+	"Rp",
+	"Gr",
 }
 
 type tuiKey int
@@ -308,6 +315,10 @@ type tuiSnapshot struct {
 	issuesErr           string
 	issuesViewer        string
 	issuesLoaded        bool
+	efficiencyReports   []tuiEfficiencyReportItem
+	efficiencyErr       string
+	lifecycleFlow       *lcFlow
+	remoteProbes        map[string]tuiRemoteAgentProbe
 }
 
 // ---------------------------------------------------------------- project discovery & read-only resolution
@@ -430,6 +441,7 @@ type tuiDatasetFingerprint struct {
 	triageJSONL    tuiFileStat
 	eventsJournal  tuiFileStat
 	lifecycleJSON  tuiFileStat
+	efficiencyDir  tuiFileStat
 	azureBudget    tuiFileStat
 	lockHold       tuiFileStat
 	lockYield      tuiFileStat
@@ -451,6 +463,7 @@ func tuiStatDataset(proj *Project) tuiDatasetFingerprint {
 		triageJSONL:    tuiStatFile(filepath.Join(d, "triage.jsonl")),
 		eventsJournal:  tuiStatFile(filepath.Join(d, eventsJournal)),
 		lifecycleJSON:  tuiStatFile(filepath.Join(d, "lifecycle.json")),
+		efficiencyDir:  tuiStatFile(filepath.Join(d, "efficiency")),
 		azureBudget:    tuiStatFile(filepath.Join(d, "azure-budget.json")),
 		lockHold:       tuiStatFile(filepath.Join(d, "locks", "hold")),
 		lockYield:      tuiStatFile(filepath.Join(d, "locks", "yield")),
@@ -540,6 +553,10 @@ type tuiLocalFileCache struct {
 
 	lifecycleStat tuiFileStat
 	lifecycleVal  lcSnapshot
+
+	effDirStat tuiFileStat
+	effReports []tuiEfficiencyReportItem
+	effErr     string
 
 	azureStat      tuiFileStat
 	azureCache     *azureBudgetCache
@@ -880,7 +897,8 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 	}
 
 	// lifecycle.json (read-only; cache validated review_rounds by stat and lazy-load
-	// per-PR segments only when PR View opens; surface non-ErrNotExist read/parse errors).
+	// full lifecycle flow / per-PR segments only when 6:Reports flow or PR View opens;
+	// surface non-ErrNotExist read/parse errors).
 	lcPath := filepath.Join(proj.Data, "lifecycle.json")
 	var lcStat tuiFileStat
 	if cache != nil {
@@ -900,6 +918,24 @@ func tuiLoadLocalSnapshotWithCache(proj *Project, noConfig bool, now time.Time, 
 		if cache != nil {
 			cache.lifecycleStat = tuiFileStat{}
 			cache.lifecycleVal = lcSnapshot{}
+		}
+	}
+
+	// efficiency/*.json (read-only).
+	effDirStat := tuiStatFile(filepath.Join(proj.Data, "efficiency"))
+	if cache != nil && effDirStat.exists && effDirStat == cache.effDirStat && cache.effErr == "" {
+		snap.efficiencyReports = cache.effReports
+	} else {
+		reps, effErr := tuiLoadEfficiencyReports(proj.Data)
+		snap.efficiencyReports = reps
+		if effErr != "" {
+			snap.efficiencyErr = effErr
+			errs = append(errs, effErr)
+		}
+		if cache != nil {
+			cache.effDirStat = effDirStat
+			cache.effReports = reps
+			cache.effErr = effErr
 		}
 	}
 
@@ -1012,6 +1048,24 @@ func tuiSanitizeSnapshot(snap *tuiSnapshot) {
 	snap.graphErr = tuiSanitizeText(snap.graphErr)
 	snap.locksErr = tuiSanitizeText(snap.locksErr)
 	snap.issuesErr = tuiSanitizeText(snap.issuesErr)
+	snap.efficiencyErr = tuiSanitizeText(snap.efficiencyErr)
+	for i := range snap.efficiencyReports {
+		notes := snap.efficiencyReports[i].Report.CoverageNotes
+		for j := range notes {
+			notes[j] = tuiSanitizeText(notes[j])
+		}
+	}
+	if snap.lifecycleFlow != nil {
+		for i := range snap.lifecycleFlow.Rows {
+			snap.lifecycleFlow.Rows[i].Title = tuiSanitizeText(snap.lifecycleFlow.Rows[i].Title)
+			snap.lifecycleFlow.Rows[i].URL = tuiSanitizeText(snap.lifecycleFlow.Rows[i].URL)
+		}
+	}
+	for k, rp := range snap.remoteProbes {
+		rp.Output = tuiSanitizeText(rp.Output)
+		rp.Err = tuiSanitizeText(rp.Err)
+		snap.remoteProbes[k] = rp
+	}
 	snap.projectName = tuiSanitizeText(snap.projectName)
 	snap.repo = tuiSanitizeText(snap.repo)
 	snap.baseBranch = tuiSanitizeText(snap.baseBranch)
@@ -1940,32 +1994,38 @@ func tuiExtractIssueNums(s string) []int {
 // ---------------------------------------------------------------- model
 
 type tuiSnapIdentity struct {
-	rev             uint64
-	seq             uint64
-	state           *state.State
-	prsLen          int
-	prsFirst        *tuiPRRow
-	hostsLen        int
-	hostsFirst      *tuiHostRow
-	eventsLen       int
-	eventsFirst     *tuiEventRow
-	issuesLen       int
-	issuesFirst     *tuiIssueRow
-	issuesSource    string
-	issuesErr       string
-	issuesLoaded    bool
-	questionsLen    int
-	questionsFirst  *state.Question
-	aQuestionsLen   int
-	aQuestionsFirst *state.Question
-	loadedLocal     bool
-	projectName     string
-	repo            string
-	dashURL         string
-	loadErr         string
-	formatBanner    string
-	holdActive      bool
-	yieldActive     bool
+	rev              uint64
+	seq              uint64
+	state            *state.State
+	prsLen           int
+	prsFirst         *tuiPRRow
+	hostsLen         int
+	hostsFirst       *tuiHostRow
+	eventsLen        int
+	eventsFirst      *tuiEventRow
+	issuesLen        int
+	issuesFirst      *tuiIssueRow
+	issuesSource     string
+	issuesErr        string
+	issuesLoaded     bool
+	questionsLen     int
+	questionsFirst   *state.Question
+	aQuestionsLen    int
+	aQuestionsFirst  *state.Question
+	loadedLocal      bool
+	projectName      string
+	repo             string
+	dashURL          string
+	loadErr          string
+	formatBanner     string
+	holdActive       bool
+	yieldActive      bool
+	efficiencyErr    string
+	effReportsLen    int
+	hasLifecycleFlow bool
+	trainLen         int
+	remoteProbesLen  int
+	remoteProbeAt    int64
 }
 
 type tuiFilteredEventsCache struct {
@@ -2067,6 +2127,24 @@ type tuiModel struct {
 	viewerCache         string
 	layout              tuiLayout
 	quit                bool
+	reportsMode         int
+	reportWeekIdx       int
+	refreshingReport    bool
+	refreshingBudget    bool
+	reportsLastMsg      string
+	reportsLastErr      string
+	graphFocusTrain     bool
+	refreshingGraph     bool
+	modal               tuiActionModal
+	pendingOpExec       *tuiPendingOp
+	probingHostKey      string
+	remoteProbes        map[string]tuiRemoteAgentProbe
+	refreshReportReq    bool
+	refreshBudgetReq    bool
+	reportsFlowStat     tuiFileStat
+	reportsFlowCache    *lcFlow
+	reportsFlowErr      string
+	reportsFlowLoaded   bool
 }
 
 type tuiFlags struct {
@@ -2092,6 +2170,10 @@ func parseTuiTab(s string) tuiTab {
 		return tuiTabHosts
 	case "events", "event", "asks", "log", "5":
 		return tuiTabEvents
+	case "reports", "report", "lifecycle", "budget", "6":
+		return tuiTabReports
+	case "graph", "train", "dag", "7":
+		return tuiTabGraph
 	default:
 		return tuiTabOverview
 	}
@@ -2142,26 +2224,36 @@ func (m *tuiModel) eventFilter() string {
 
 func (m *tuiModel) snapIdentity() tuiSnapIdentity {
 	id := tuiSnapIdentity{
-		rev:           m.snap.rev,
-		seq:           m.snapSeq,
-		state:         m.snap.state,
-		prsLen:        len(m.snap.prs),
-		hostsLen:      len(m.snap.hosts),
-		eventsLen:     len(m.snap.events),
-		issuesLen:     len(m.snap.issues),
-		issuesSource:  m.snap.issuesSource,
-		issuesErr:     m.snap.issuesErr,
-		issuesLoaded:  m.snap.issuesLoaded,
-		questionsLen:  len(m.snap.questions),
-		aQuestionsLen: len(m.snap.agentQuestions),
-		loadedLocal:   m.snap.loadedLocal,
-		projectName:   m.snap.projectName,
-		repo:          m.snap.repo,
-		dashURL:       m.snap.dashURL,
-		loadErr:       m.snap.loadErr,
-		formatBanner:  m.snap.formatBanner,
-		holdActive:    m.snap.holdActive,
-		yieldActive:   m.snap.yieldActive,
+		rev:              m.snap.rev,
+		seq:              m.snapSeq,
+		state:            m.snap.state,
+		prsLen:           len(m.snap.prs),
+		hostsLen:         len(m.snap.hosts),
+		eventsLen:        len(m.snap.events),
+		issuesLen:        len(m.snap.issues),
+		issuesSource:     m.snap.issuesSource,
+		issuesErr:        m.snap.issuesErr,
+		issuesLoaded:     m.snap.issuesLoaded,
+		questionsLen:     len(m.snap.questions),
+		aQuestionsLen:    len(m.snap.agentQuestions),
+		loadedLocal:      m.snap.loadedLocal,
+		projectName:      m.snap.projectName,
+		repo:             m.snap.repo,
+		dashURL:          m.snap.dashURL,
+		loadErr:          m.snap.loadErr,
+		formatBanner:     m.snap.formatBanner,
+		holdActive:       m.snap.holdActive,
+		yieldActive:      m.snap.yieldActive,
+		efficiencyErr:    m.snap.efficiencyErr,
+		effReportsLen:    len(m.snap.efficiencyReports),
+		hasLifecycleFlow: m.snap.lifecycleFlow != nil,
+		trainLen:         len(m.snap.train),
+		remoteProbesLen:  len(m.snap.remoteProbes),
+	}
+	for _, rp := range m.snap.remoteProbes {
+		if ts := rp.At.UnixNano(); ts > id.remoteProbeAt {
+			id.remoteProbeAt = ts
+		}
 	}
 	if len(m.snap.prs) > 0 {
 		id.prsFirst = &m.snap.prs[0]
@@ -2339,6 +2431,9 @@ func (m *tuiModel) reloadOnTick(now time.Time) bool {
 	prevLoaded := m.snap.issuesLoaded
 	prevViewer := m.snap.issuesViewer
 	m.snap = tuiLoadLocalSnapshotWithCache(m.proj, m.noConfig, now, m.ensureFileCache())
+	if len(m.remoteProbes) > 0 {
+		m.snap.remoteProbes = maps.Clone(m.remoteProbes)
+	}
 	m.lastDataFP = fp
 	m.hasDataFP = true
 	m.snapSeq++
@@ -2361,10 +2456,15 @@ func (m *tuiModel) forceReloadLocal(now time.Time, preserveGH bool) {
 	prevViewer := m.snap.issuesViewer
 	m.hasDataFP = false
 	m.hasPRLogFP = false
+	m.reportsFlowLoaded = false
+	m.reportsFlowStat = tuiFileStat{}
 	m.fileCache = &tuiLocalFileCache{}
 	m.lastDataFP = tuiStatDataset(m.proj)
 	m.hasDataFP = true
 	m.snap = tuiLoadLocalSnapshotWithCache(m.proj, m.noConfig, now, m.fileCache)
+	if len(m.remoteProbes) > 0 {
+		m.snap.remoteProbes = maps.Clone(m.remoteProbes)
+	}
 	m.snapSeq++
 	if prevLoaded || (preserveGH && (prevSource == "loading" || prevSource == "github" || prevSource == "error")) {
 		m.snap.issues = prevIssues
@@ -2813,6 +2913,8 @@ func (m *tuiModel) tabItemCount(tab tuiTab) int {
 		return len(m.snap.hosts)
 	case tuiTabEvents:
 		return len(m.filteredEvents())
+	case tuiTabGraph:
+		return m.graphTabCount()
 	default:
 		return 0
 	}
@@ -2875,6 +2977,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 	}
 	if m.answer.open {
 		return m.handleAnswerKey(ev)
+	}
+	if m.modal.open {
+		return m.handleActionModalKey(ev)
 	}
 	m.notice = ""
 
@@ -3038,8 +3143,11 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 	case keyChar:
 		switch ev.ch {
 		case 'a':
-			if m.tab == tuiTabOverview || m.tab == tuiTabEvents {
+			switch m.tab {
+			case tuiTabOverview, tuiTabEvents:
 				m.triggerAnswerKey()
+			case tuiTabGraph, tuiTabPRs:
+				m.triggerTrainAddPR()
 			}
 		case '1':
 			m.tab = tuiTabOverview
@@ -3051,6 +3159,69 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 			m.tab = tuiTabHosts
 		case '5':
 			m.tab = tuiTabEvents
+		case '6':
+			m.tab = tuiTabReports
+		case '7':
+			m.tab = tuiTabGraph
+		case 'M':
+			m.openMaintenanceMenu()
+		case 'v':
+			switch m.tab {
+			case tuiTabReports:
+				m.reportsMode = (m.reportsMode + 1) % 2
+				m.scroll[tuiTabReports] = 0
+			case tuiTabGraph:
+				m.graphFocusTrain = !m.graphFocusTrain
+				m.cursor[tuiTabGraph] = 0
+				m.scroll[tuiTabGraph] = 0
+			}
+		case '[':
+			if m.tab == tuiTabReports && m.reportsMode == 0 && len(m.snap.efficiencyReports) > 0 {
+				if m.reportWeekIdx+1 < len(m.snap.efficiencyReports) {
+					m.reportWeekIdx++
+					m.scroll[tuiTabReports] = 0
+				}
+			}
+		case ']':
+			if m.tab == tuiTabReports && m.reportsMode == 0 && len(m.snap.efficiencyReports) > 0 {
+				if m.reportWeekIdx > 0 {
+					m.reportWeekIdx--
+					m.scroll[tuiTabReports] = 0
+				}
+			}
+		case 'B':
+			if m.tab == tuiTabReports {
+				if m.offline {
+					m.notice = "offline mode: Azure budget refresh requires network"
+				} else {
+					m.refreshBudgetReq = true
+					m.refreshingBudget = true
+					m.notice = "refreshing Azure budget..."
+				}
+			}
+		case 'u':
+			if m.tab == tuiTabGraph {
+				m.triggerGraphRefresh()
+			}
+		case 'T':
+			if m.tab == tuiTabGraph {
+				m.triggerTrainRetryPR()
+			}
+		case 'x':
+			switch m.tab {
+			case tuiTabGraph:
+				m.triggerTrainRemovePR()
+			case tuiTabHosts:
+				m.triggerHostStopAgent()
+			}
+		case 'H':
+			if m.tab == tuiTabGraph || m.tab == tuiTabPRs {
+				m.triggerToggleHold()
+			}
+		case 'e':
+			if m.tab == tuiTabHosts {
+				m.triggerHostProbe()
+			}
 		case 'h':
 			m.tab = (m.tab + tuiTabCount - 1) % tuiTabCount
 		case 'l':
@@ -3113,9 +3284,19 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) tuiKeyAction {
 			act.reloadLocal = true
 			m.notice = "reloaded local state"
 		case 'R':
-			act.reloadLocal = true
-			act.refreshGitHub = true
-			m.notice = "refreshing GitHub issues..."
+			if m.tab == tuiTabReports {
+				if m.offline {
+					m.notice = "offline mode: efficiency & lifecycle refresh requires network"
+				} else {
+					m.refreshReportReq = true
+					m.refreshingReport = true
+					m.notice = "refreshing efficiency & lifecycle reports..."
+				}
+			} else {
+				act.reloadLocal = true
+				act.refreshGitHub = true
+				m.notice = "refreshing GitHub issues..."
+			}
 		}
 	}
 	return act
@@ -3248,6 +3429,8 @@ func (m *tuiModel) handleMouse(ev tuiKeyEvent) tuiKeyAction {
 	// Right-click = back / close overlay.
 	if baseBtn == 2 {
 		switch {
+		case m.modal.open:
+			m.modal = tuiActionModal{}
 		case m.showHelp:
 			m.showHelp = false
 		case m.prViewOpen:
@@ -4083,8 +4266,8 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 				writeSeg(" ", " ")
 			}
 		}
-	case width < 96:
-		// Medium header: `pc  1:Ov 2:PR 3:Is 4:Ho 5:Ev`
+	case width < 106:
+		// Medium header: `pc  1:Ov 2:PR 3:Is 4:Ho 5:Ev 6:Rp 7:Gr`
 		writeSeg("pc  ", pal.bold+pal.cyan+"pc"+pal.reset+"  ")
 		for i := tuiTab(0); i < tuiTabCount; i++ {
 			lbl := fmt.Sprintf("%d:%s", i+1, tuiTabShort[i])
@@ -4101,10 +4284,10 @@ func (m *tuiModel) renderHeader(width int, pal tuiPalette) string {
 			}
 		}
 	default:
-		// Wide header: `pr-coord@<project>   1:Overview  2:PRs  3:Issues  4:Hosts  5:Events`
+		// Wide header: `pr-coord@<project>   1:Overview  2:PRs  3:Issues  4:Hosts  5:Events  6:Reports  7:Graph`
 		writeSeg("pr-coord", pal.bold+pal.cyan+"pr-coord"+pal.reset)
 		if m.snap.projectName != "" {
-			projBudget := max(10, width-92)
+			projBudget := max(6, width-102)
 			pvis := "@" + truncateRunes(m.snap.projectName, projBudget)
 			writeSeg(pvis, pal.dim+pvis+pal.reset)
 		}
@@ -4208,6 +4391,22 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 			}
 			keys = "Enter:submit" + defHint + "  ←/→:move  Ctrl+U:clear  ↑/↓:scroll  Esc:cancel"
 		}
+	case m.modal.open:
+		switch m.modal.kind {
+		case tuiModalMaintMenu:
+			keys = "j/k:select  1-4/Enter:choose  M/Esc:close"
+			if width < 76 {
+				keys = "j/k 1-4 ↵ Esc:close"
+			}
+		case tuiModalConfirm:
+			keys = "y/Enter:confirm  n/Esc:cancel"
+		default:
+			if m.modal.pending.applyAfter != nil && m.modal.errMsg == "" {
+				keys = "a:apply cleanup  j/k:scroll  Enter/Esc:close"
+			} else {
+				keys = "j/k:scroll  Enter/Esc:close"
+			}
+		}
 	case m.showHelp:
 		keys = "Esc/?:close  j/k:scroll  q:quit"
 	case m.prViewOpen:
@@ -4228,22 +4427,26 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 				webHint = " o:web"
 			}
 			if m.hasOpenAsks() {
-				keys = "1-5 a:ans" + webHint + " j/k" + pShort + " r ? q"
+				keys = "1-7 a:ans" + webHint + " M j/k" + pShort + " ? q"
 			} else {
-				keys = "1-5 j/k" + webHint + pShort + " r R ? q"
+				keys = "1-7 M j/k" + webHint + pShort + " r R ? q"
 			}
 		case tuiTabPRs:
-			keys = "↵:log Spc f:" + m.prFilter() + " s" + pShort + " ? q"
+			keys = "↵:log Spc a:tr f:" + m.prFilter() + pShort + " ? q"
 		case tuiTabIssues:
 			keys = "↵:info f:" + m.issueFilter() + " R" + pShort + " ? q"
 		case tuiTabHosts:
-			keys = "↵:info j/k r" + pShort + " ? q"
+			keys = "↵:info e:prb x:stp M j/k" + pShort + " ? q"
 		case tuiTabEvents:
 			if _, ok := m.selectedOpenAsk(); ok || m.hasOpenAsks() {
 				keys = "a:ans ↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
 			} else {
 				keys = "↵:info f:" + m.eventFilter() + " r" + pShort + " ? q"
 			}
+		case tuiTabReports:
+			keys = "v:view [/] R:rpt B:az M" + pShort + " ? q"
+		case tuiTabGraph:
+			keys = "v:foc a:add x:rm H:hld u:gr M" + pShort + " ? q"
 		}
 	default:
 		switch m.tab {
@@ -4256,21 +4459,25 @@ func (m *tuiModel) renderFooter(width int, scrollHint string, pal tuiPalette) st
 			if m.snap.dashURL != "" {
 				webHint = "  o:web"
 			}
-			keys = "1-5/Tab:views" + askHint + webHint + "  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
+			keys = "1-7/Tab:views" + askHint + webHint + "  M:maint  j/k:scroll" + projHint + privHint + "  r:reload  R:gh-issues  ?:help  q:quit"
 		case tuiTabPRs:
-			keys = "Enter:PR+log  Space:preview  f:" + m.prFilter() + "  s:" + m.prSort() + projHint + privHint + "  r:reload  ?:help  q:quit"
+			keys = "Enter:PR+log  a:train-add  H:hold  f:" + m.prFilter() + "  s:" + m.prSort() + "  M:maint" + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabIssues:
-			keys = "Enter:details  f:" + m.issueFilter() + "  R:fetch-gh" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			keys = "Enter:details  f:" + m.issueFilter() + "  R:fetch-gh  M:maint" + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabHosts:
-			keys = "Enter/Space:details  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+			keys = "Enter/Spc:details  e:probe-agents  x:stop-agent  M:maint  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
 		case tuiTabEvents:
 			if _, ok := m.selectedOpenAsk(); ok {
-				keys = "a/Enter:answer  Space:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+				keys = "a/Enter:answer  Space:details  f:" + m.eventFilter() + "  M:maint  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
 			} else if m.hasOpenAsks() {
-				keys = "Enter:details  a:answer  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+				keys = "Enter:details  a:answer  f:" + m.eventFilter() + "  M:maint  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
 			} else {
-				keys = "Enter:details  f:" + m.eventFilter() + "  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
+				keys = "Enter:details  f:" + m.eventFilter() + "  M:maint  j/k:select" + projHint + privHint + "  r:reload  ?:help  q:quit"
 			}
+		case tuiTabReports:
+			keys = "v:eff/flow  [/]:week  R:refresh-report  B:azure-budget  M:maint  j/k:scroll" + projHint + privHint + "  ?:help  q:quit"
+		case tuiTabGraph:
+			keys = "v:graph/train  Enter:details  a:add  T:retry  x:rm  H:hold  u:recompute-graph  M:maint" + projHint + privHint + "  ?:help  q:quit"
 		}
 	}
 
@@ -4305,17 +4512,22 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	}
 	m.layout = tuiLayout{listTab: -1}
 
-	// Lazily ensure per-PR lifecycle segments/waste are loaded from the
-	// unredacted dataDir before privacy redaction runs.
+	// Lazily ensure per-PR lifecycle segments or 6:Reports lifecycle flow are
+	// loaded from unredacted dataDir before privacy redaction runs.
 	var lazyPRLifecycle *lcSeries
-	if m.prViewOpen && !m.showHelp && !m.answer.open {
+	if m.prViewOpen && !m.showHelp && !m.answer.open && !m.modal.open {
 		lazyPRLifecycle = m.loadPRViewLifecycle(m.snap.dataDir, m.prViewNum)
+	}
+	if m.tab == tuiTabReports && m.reportsMode == 1 && m.snap.loadedLocal && !m.showHelp && !m.answer.open && !m.modal.open {
+		m.ensureReportsLifecycleFlow()
 	}
 
 	var redactor *tuiPrivacyRedactor
 	if m.privacy > 0 {
 		origSnap := m.snap
 		origNotice := m.notice
+		origRepMsg := m.reportsLastMsg
+		origRepErr := m.reportsLastErr
 		id := m.snapIdentity()
 		if !m.hasRedacted || m.redactedPriv != m.privacy || m.redactedKey != id {
 			m.redactedSnap, m.redactor = tuiRedactSnapshot(m.snap, m.privacy)
@@ -4329,18 +4541,26 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 		if m.notice != "" {
 			m.notice = m.redactor.scrubText(m.notice)
 		}
+		if m.reportsLastMsg != "" {
+			m.reportsLastMsg = m.redactor.scrubText(m.reportsLastMsg)
+		}
+		if m.reportsLastErr != "" {
+			m.reportsLastErr = m.redactor.scrubText(m.reportsLastErr)
+		}
 		redactor = m.redactor
 		defer func() {
 			m.snap = origSnap
 			m.notice = origNotice
+			m.reportsLastMsg = origRepMsg
+			m.reportsLastErr = origRepErr
 		}()
 	}
 
 	pal := makeTuiPalette(useColor)
 	var lines []string
 
-	// Full-screen PR & Certification Detail + Log Tail View (Help & Answer modal take precedence).
-	if m.prViewOpen && !m.showHelp && !m.answer.open {
+	// Full-screen PR & Certification Detail + Log Tail View (Help, Answer & Action modals take precedence).
+	if m.prViewOpen && !m.showHelp && !m.answer.open && !m.modal.open {
 		viewH := height - 1 // footer
 		if m.devBar != "" && height >= 6 {
 			lines = append(lines, m.renderDevBar(width, pal))
@@ -4415,6 +4635,8 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 	var scrollHint string
 	if m.answer.open {
 		body, scrollHint = m.renderAnswerModal(width, bodyH, redactor, pal)
+	} else if m.modal.open {
+		body, scrollHint = m.renderActionModal(width, bodyH, redactor, pal)
 	} else if m.showHelp {
 		body, scrollHint = m.renderHelp(width, bodyH, pal)
 	} else {
@@ -4429,6 +4651,10 @@ func (m *tuiModel) renderFrame(width, height int, useColor bool) string {
 			body, scrollHint = m.renderHostsTab(width, bodyH, bodyStartRow, pal)
 		case tuiTabEvents:
 			body, scrollHint = m.renderEventsTab(width, bodyH, bodyStartRow, pal)
+		case tuiTabReports:
+			body, scrollHint = m.renderReportsTab(width, bodyH, bodyStartRow, pal)
+		case tuiTabGraph:
+			body, scrollHint = m.renderGraphTab(width, bodyH, bodyStartRow, pal)
 		}
 	}
 
@@ -5473,7 +5699,8 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 
 	remH := max(4, bodyH-len(topBox))
 	showDetail := len(hosts) > 0 && ((m.detailOpen[tuiTabHosts] && remH >= 9) || remH >= 14)
-	showWorkers := m.snap.state != nil && (len(m.snap.state.Agents) > 0 || len(m.snap.state.Runs) > 0) && remH >= 20
+	envLines := m.renderHostsRemoteEnvLines(hosts, innerW, pal)
+	showWorkers := ((m.snap.state != nil && (len(m.snap.state.Agents) > 0 || len(m.snap.state.Runs) > 0)) || len(envLines) > 0) && remH >= 20
 
 	detailH := 0
 	if showDetail {
@@ -5607,21 +5834,29 @@ func (m *tuiModel) renderHostsTab(width, bodyH, bodyStartRow int, pal tuiPalette
 
 	if workersH > 0 {
 		var wLines []string
-		for _, a := range m.snap.state.Agents {
-			wLines = append(wLines, fmt.Sprintf(" %sagent%s %-12s %-8s %-10s %s",
-				pal.cyan, pal.reset, truncateRunes(a.Name, 12), a.Status, truncateRunes(a.Machine, 10),
-				truncateRunes(cmp.Or(a.PR+" "+a.Task, a.At), max(10, innerW-42))))
+		if m.snap.state != nil {
+			for _, a := range m.snap.state.Agents {
+				wLines = append(wLines, fmt.Sprintf(" %sagent%s %-12s %-8s %-10s %s",
+					pal.cyan, pal.reset, truncateRunes(a.Name, 12), a.Status, truncateRunes(a.Machine, 10),
+					truncateRunes(cmp.Or(a.PR+" "+a.Task, a.At), max(10, innerW-42))))
+			}
+			for _, r := range m.snap.state.Runs {
+				wLines = append(wLines, fmt.Sprintf(" %srun%s   %-12s %-8s %-10s %s",
+					pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 12), r.Status, truncateRunes(r.Host, 10),
+					truncateRunes(cmp.Or(r.Cmd, r.At), max(10, innerW-42))))
+			}
 		}
-		for _, r := range m.snap.state.Runs {
-			wLines = append(wLines, fmt.Sprintf(" %srun%s   %-12s %-8s %-10s %s",
-				pal.yellow, pal.reset, truncateRunes(cmp.Or(r.Label, r.ID), 12), r.Status, truncateRunes(r.Host, 10),
-				truncateRunes(cmp.Or(r.Cmd, r.At), max(10, innerW-42))))
-		}
+		wLines = append(wLines, envLines...)
 		maxW := max(1, workersH-2)
 		if len(wLines) > maxW {
 			wLines = wLines[:maxW]
 		}
-		out = append(out, tuiBox("Workers & Remote Runs", fmt.Sprintf("%d agents · %d runs", len(m.snap.state.Agents), len(m.snap.state.Runs)), wLines, width, pal)...)
+		agCnt, runCnt := 0, 0
+		if m.snap.state != nil {
+			agCnt = len(m.snap.state.Agents)
+			runCnt = len(m.snap.state.Runs)
+		}
+		out = append(out, tuiBox("Workers, Remote Envs & Runs", fmt.Sprintf("%d agents · %d runs · %d envs", agCnt, runCnt, len(envLines)), wLines, width, pal)...)
 	}
 
 	return out, scrollHint
@@ -5829,7 +6064,7 @@ func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, strin
 	innerW := max(20, width-4)
 	rows := []string{
 		" " + pal.bold + "Navigation" + pal.reset,
-		"   1-5, Tab/Shift+Tab, h/l, ←/→   Switch tabs (Overview, PRs, Issues, Hosts, Events)",
+		"   1-7, Tab/Shift+Tab, h/l, ←/→   Switch tabs (Overview, PRs, Issues, Hosts, Events, Reports, Graph)",
 		"   j/k, ↑/↓, PgUp/PgDn, g/G       Move selection or scroll vertically",
 		"   Enter                          Open full-screen PR/Cert Log View (2:PRs), Answer open ask (5:Events), or Details",
 		"   a                              Answer open owner/agent question (1:Overview & 5:Events)",
@@ -5841,7 +6076,11 @@ func (m *tuiModel) renderHelp(width, bodyH int, pal tuiPalette) ([]string, strin
 		"   s                              Cycle sort order on 2:PRs (bucket/number/ci/rounds)",
 		"   [ / ] / Tab                    Cycle log files inside full-screen PR Log View",
 		"   r                              Reload local state files (and current PR log)",
-		"   R                              Refresh live GitHub issue queue in background",
+		"   R                              Refresh live GitHub issues (or weekly report + lifecycle on 6:Reports)",
+		"   v / [/] / B                    Reports: toggle eff/flow · cycle week · refresh Azure budget",
+		"   a / T / x / H / u              Graph/Train: add · retry · remove · hold · recompute graph (v focus)",
+		"   e / x                          Hosts: probe remote agent env · stop remote agent/env",
+		"   M                              Open Maintenance & Operator Actions modal (worktree-clean/cancel-stale/yield-runners/triage)",
 		"   P                              Switch configured project (~/.config/pr-coordinator)",
 		"   o                              Open Web Dashboard in browser (1:Overview)",
 		"   p                              Cycle privacy redaction: off → names → all",
@@ -5887,7 +6126,7 @@ func parseTuiDumpSize(spec string) (int, int, error) {
 func parseTuiFlags(cmd string, args []string) (*CommandLine, tuiFlags, error) {
 	cl := newCommandLine(cmd, "", "Interactive bedside-styled terminal dashboard for pr-coord.")
 	var fl tuiFlags
-	cl.StringVar(&fl.tab, "tab", "overview", "initial tab: overview|prs|issues|hosts|events")
+	cl.StringVar(&fl.tab, "tab", "overview", "initial tab: overview|prs|issues|hosts|events|reports|graph")
 	cl.DurationVar(&fl.interval, "interval", 2*time.Second, "local state poll interval (min 250ms)")
 	cl.BoolVar(&fl.offline, "offline", false, "skip background gh issue list fetch; render local state only")
 	cl.BoolVar(&fl.liveGH, "live-gh", false, "allow live gh issue list in --dump / --dump-ansi mode")
@@ -6000,6 +6239,53 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				}
 				if act.refreshGitHub {
 					refreshDumpIssues(m.proj, m.noConfig, m.offline)
+				}
+				if m.pendingOpExec != nil {
+					res := m.executePendingOp(ctx)
+					m.applyOpResult(res)
+					if res.reload {
+						m.forceReloadLocal(app.Clock.Now(), true)
+					}
+				}
+				if m.probingHostKey != "" {
+					hk := m.probingHostKey
+					m.probingHostKey = ""
+					for _, h := range m.snap.hosts {
+						if h.Key == hk {
+							probe := tuiProbeRemoteEnvFn(ctx, m.proj, h)
+							if m.remoteProbes == nil {
+								m.remoteProbes = map[string]tuiRemoteAgentProbe{}
+							}
+							m.remoteProbes[hk] = probe
+							m.snap.remoteProbes = maps.Clone(m.remoteProbes)
+							m.snapSeq++
+							break
+						}
+					}
+				}
+				if m.refreshReportReq {
+					m.refreshReportReq = false
+					m.refreshingReport = false
+					if !m.offline && m.proj != nil {
+						if err := tuiRefreshEfficiencyFn(ctx, m.proj, m.currentReportWeek(), app.Clock.Now()); err != nil {
+							m.reportsLastErr = err.Error()
+						} else {
+							m.reportsLastMsg = "refreshed report + lifecycle"
+							m.forceReloadLocal(app.Clock.Now(), true)
+						}
+					}
+				}
+				if m.refreshBudgetReq {
+					m.refreshBudgetReq = false
+					m.refreshingBudget = false
+					if !m.offline && m.proj != nil {
+						if err := tuiRefreshAzureBudgetFn(ctx, m.proj, app.Clock.Now()); err != nil {
+							m.reportsLastErr = err.Error()
+						} else {
+							m.reportsLastMsg = "refreshed Azure budget"
+							m.forceReloadLocal(app.Clock.Now(), true)
+						}
+					}
 				}
 				_ = m.renderFrame(w, h, useColor)
 			}
@@ -6240,6 +6526,14 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		dashWG.Wait()
 	}()
 
+	// Async operator action, report/budget refresh, and remote agent probe workers.
+	opCh := make(chan tuiOpDoneMsg, 4)
+	reportsOpCh := make(chan tuiReportsOpMsg, 4)
+	remoteProbeCh := make(chan tuiRemoteProbeDoneMsg, 4)
+	var opsWG sync.WaitGroup
+	var opsSeq uint64
+	defer opsWG.Wait()
+
 	// Trigger initial background GitHub issue fetch so frame 0 shows honest "Loading...".
 	if !m.offline && !m.noConfig && m.proj != nil && m.proj.Repo != "" {
 		startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
@@ -6274,12 +6568,13 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 			}
 			return pending
 		}
-		prevHelp, prevAnswer, prevPRView := m.showHelp, m.answer.open, m.prViewOpen
+		prevHelp, prevAnswer, prevPRView, prevModal := m.showHelp, m.answer.open, m.prViewOpen, m.modal.open
 		act := m.handleKey(ev)
 		forceFull := act.fullRedraw ||
 			m.showHelp != prevHelp ||
 			m.answer.open != prevAnswer ||
-			m.prViewOpen != prevPRView
+			m.prViewOpen != prevPRView ||
+			m.modal.open != prevModal
 		if act.fullRedraw {
 			screen.ForceClear()
 		}
@@ -6315,6 +6610,105 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 		if act.refreshGitHub {
 			m.offline = false
 			startIssueFetch(m.proj, m.snap.triage, m.snap.state.Agents, m.viewerCache)
+		}
+		if m.pendingOpExec != nil {
+			opsSeq++
+			seq := opsSeq
+			op := *m.pendingOpExec
+			m.pendingOpExec = nil
+			pCopy := m.proj
+			offlineCopy := m.offline
+			opsWG.Add(1)
+			go func() {
+				defer opsWG.Done()
+				opCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+				defer cancel()
+				tmp := &tuiModel{proj: pCopy, snap: m.snap, offline: offlineCopy, pendingOpExec: &op}
+				res := tmp.executePendingOp(opCtx)
+				res.seq = seq
+				select {
+				case opCh <- res:
+				case <-ctx.Done():
+				}
+			}()
+		}
+		if m.probingHostKey != "" {
+			hk := m.probingHostKey
+			m.probingHostKey = ""
+			pCopy := m.proj
+			var targetHost tuiHostRow
+			found := false
+			for _, h := range m.snap.hosts {
+				if h.Key == hk {
+					targetHost = h
+					found = true
+					break
+				}
+			}
+			if found && !m.offline {
+				opsWG.Add(1)
+				go func() {
+					defer opsWG.Done()
+					pCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+					defer cancel()
+					probe := tuiProbeRemoteEnvFn(pCtx, pCopy, targetHost)
+					select {
+					case remoteProbeCh <- tuiRemoteProbeDoneMsg{
+						hostKey: hk,
+						output:  probe.Output,
+						err:     probe.Err,
+						agents:  probe.Agents,
+						at:      probe.At,
+					}:
+					case <-ctx.Done():
+					}
+				}()
+			}
+		}
+		if m.refreshReportReq {
+			m.refreshReportReq = false
+			if !m.offline && m.proj != nil {
+				opsSeq++
+				seq := opsSeq
+				pCopy := m.proj
+				wk := m.currentReportWeek()
+				opsWG.Add(1)
+				go func() {
+					defer opsWG.Done()
+					rCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+					defer cancel()
+					msg := tuiReportsOpMsg{seq: seq, projName: pCopy.Name, kind: "report", notice: "refreshed report + lifecycle"}
+					if err := tuiRefreshEfficiencyFn(rCtx, pCopy, wk, time.Now()); err != nil {
+						msg.err = err.Error()
+					}
+					select {
+					case reportsOpCh <- msg:
+					case <-ctx.Done():
+					}
+				}()
+			}
+		}
+		if m.refreshBudgetReq {
+			m.refreshBudgetReq = false
+			if !m.offline && m.proj != nil {
+				opsSeq++
+				seq := opsSeq
+				pCopy := m.proj
+				opsWG.Add(1)
+				go func() {
+					defer opsWG.Done()
+					bCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					defer cancel()
+					msg := tuiReportsOpMsg{seq: seq, projName: pCopy.Name, kind: "azure", notice: "refreshed Azure budget"}
+					if err := tuiRefreshAzureBudgetFn(bCtx, pCopy, time.Now()); err != nil {
+						msg.err = err.Error()
+					}
+					select {
+					case reportsOpCh <- msg:
+					case <-ctx.Done():
+					}
+				}()
+			}
 		}
 		if !m.quit && (!act.noRedraw || forceFull) {
 			draw(forceFull)
@@ -6378,6 +6772,46 @@ func tuiLaunch(ctx context.Context, cmd string, opts tuiLaunchOpts, args []strin
 				m.snap.issuesLoaded = true
 			}
 			m.snapSeq++
+			draw(false)
+		case res := <-opCh:
+			if m.proj != nil && res.projName == m.proj.Name {
+				m.applyOpResult(res)
+				if res.reload {
+					m.forceReloadLocal(time.Now(), true)
+				}
+				draw(true)
+			}
+		case rmsg := <-reportsOpCh:
+			if m.proj != nil && rmsg.projName == m.proj.Name {
+				if rmsg.kind == "report" {
+					m.refreshingReport = false
+				} else {
+					m.refreshingBudget = false
+				}
+				if rmsg.err != "" {
+					m.reportsLastErr = tuiSanitizeText(rmsg.err)
+					m.notice = rmsg.kind + " refresh failed"
+				} else {
+					m.reportsLastErr = ""
+					m.reportsLastMsg = rmsg.notice
+					m.notice = rmsg.notice
+					m.forceReloadLocal(time.Now(), true)
+				}
+				draw(false)
+			}
+		case prb := <-remoteProbeCh:
+			if m.remoteProbes == nil {
+				m.remoteProbes = map[string]tuiRemoteAgentProbe{}
+			}
+			m.remoteProbes[prb.hostKey] = tuiRemoteAgentProbe{
+				Output: prb.output,
+				Err:    prb.err,
+				Agents: prb.agents,
+				At:     prb.at,
+			}
+			m.snap.remoteProbes = maps.Clone(m.remoteProbes)
+			m.snapSeq++
+			m.notice = "probed " + prb.hostKey
 			draw(false)
 		case ev, ok := <-keyCh:
 			if !ok {
