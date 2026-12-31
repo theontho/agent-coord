@@ -528,18 +528,19 @@ func (c *Coordinator) overdue(x *Lease, now float64) bool {
 // invariant across whyKindCached/projectedFit/projection/overruns calls until
 // a lease is granted or resized.
 type leaseSnapshot struct {
-	now         float64
-	cores       float64
-	mem         int64
-	eps         float64
-	vmCores     float64
-	vmMem       int64
-	outside     float64 // unleased() + vmCores()
-	netBusy     float64 // netBusy(nil)
-	available   *int64
-	measuredMem bool
-	footprints  map[string]int64
-	outOfBusy   map[string]bool
+	now            float64
+	cores          float64
+	mem            int64
+	eps            float64
+	vmCores        float64
+	vmMem          int64
+	unleasedWSLMem int64
+	outside        float64 // unleased() + vmCores()
+	netBusy        float64 // netBusy(nil)
+	available      *int64
+	measuredMem    bool
+	footprints     map[string]int64
+	outOfBusy      map[string]bool
 
 	leases                 []*Lease
 	leaseIdx               map[*Lease]int
@@ -664,14 +665,9 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 	n := len(leases)
 	cores, mem := c.capacity()
 	now := c.now()
-	var vmCores float64
-	var vmMem int64
-	if len(c.vms) > 0 {
-		for _, vm := range c.vmsUnleased() {
-			vmCores += vm.Cores
-			vmMem += vm.Mem
-		}
-	}
+	vmCores := c.vmCores()
+	vmMem := c.vmMem()
+	unleasedWSLMem := c.unleasedWSLMem()
 	counted := c.countedOnce()
 	warmingOnce := c.warmingOnceWith(counted, now)
 	var once map[string]bool
@@ -696,6 +692,7 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		eps:            c.eps(),
 		vmCores:        vmCores,
 		vmMem:          vmMem,
+		unleasedWSLMem: unleasedWSLMem,
 		outside:        c.unleasedWith(counted, outerOf, vmCores) + vmCores,
 		netBusy:        c.netBusyWith(nil, counted, warmingOnce, outerOf, vmCores),
 		available:      c.available,
@@ -745,7 +742,7 @@ func (ac *admitCache) snapshot(c *Coordinator) *leaseSnapshot {
 		}
 		isWarm := isWarming(x, now)
 		if isWarm && c.available != nil {
-			s.warmingGrowth += max(0, mc-c.footprintOf(x.PID))
+			s.warmingGrowth += max(0, mc-c.leaseFootprint(x))
 		}
 		if !x.IO {
 			if isWarm {
@@ -912,12 +909,26 @@ func (c *Coordinator) projectedFitCached(head *Lease, ending []*Lease, req *Leas
 	}
 	claims += remMemClaims
 
-	newClaims := claims - remMemClaims
-	reserved := claims+s.vmMem <= s.mem
+	var wslReqClaim, wslReqNeed int64
+	if head.WSL {
+		wslReqClaim += headMemClaim
+		wslReqNeed += c.memNeed(head)
+	}
+	if req != nil && req.WSL {
+		wslReqClaim += c.memClaim(req)
+		wslReqNeed += c.memNeed(req)
+	}
+	claimCredit := min(wslReqClaim, s.unleasedWSLMem)
+	needCredit := min(wslReqNeed, s.unleasedWSLMem)
+
+	newClaims := claims - remMemClaims - claimCredit
+	effClaims := claims - claimCredit
+	effNeed := need - needCredit
+	reserved := effClaims+s.vmMem <= s.mem
 	if reserved && s.available != nil {
 		reserved = newClaims <= *s.available+freed-remGrowth-c.baseReserve()
 	}
-	if !reserved && !c.memFitsSnap(s, need, max(0, newClaims-need), ending, isEnding) {
+	if !reserved && !c.memFitsSnap(s, effNeed, max(0, newClaims-effNeed), ending, isEnding) {
 		return false
 	}
 

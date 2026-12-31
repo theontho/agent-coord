@@ -786,8 +786,11 @@ func measureGuestsCtx(ctx context.Context, guests []VM, sample float64) []VM {
 	}
 	for i := range guests {
 		after, ok := cpuSeconds(guests[i].PID, false)
-		if ok && before[i] != nil {
-			guests[i].Cores = round((after-*before[i])/sample, 1)
+		if ok {
+			guests[i].CPUSeconds = after
+			if before[i] != nil {
+				guests[i].Cores = round((after-*before[i])/sample, 1)
+			}
 		}
 		guests[i].Mem = footprint(guests[i].PID)
 	}
@@ -846,6 +849,8 @@ func diskFree(mount string) int64 {
 	}
 	return int64(st.Bavail) * st.Frsize
 }
+
+func treeHasWSL(pids []int) bool { return false }
 
 // archiveMounts are the mount points of the HDD archive pools (ZFS):
 // reference archives only; active work belongs on the SSDs.

@@ -238,6 +238,18 @@ func cmdRun(a *Args) (int, error) {
 	return runWithRetry(a, command)
 }
 
+// isWSLCommand reports whether command invokes wsl or wsl.exe.
+func isWSLCommand(command []string) bool {
+	if len(command) == 0 {
+		return false
+	}
+	base := command[0]
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	return strings.EqualFold(base, "wsl") || strings.EqualFold(base, "wsl.exe")
+}
+
 // runLeasedFn is runLeased, replaceable in tests.
 var runLeasedFn = runLeased
 
@@ -250,6 +262,9 @@ func runLeased(a *Args, command []string, retry map[string]any, outcome *runOutc
 		return 0, fail("agent-coord: managed run must be the named systemd service's main process")
 	}
 	req := leaseRequest(a, pid)
+	if a.WSL || (goos == "windows" && isWSLCommand(command)) {
+		req["wsl"] = true
+	}
 	req["run_unit"] = nilIfEmpty(a.ManagedUnit)
 	req["private_tmp"] = PrivateTmp && !a.SharedTmp
 	if a.Ports > 0 {

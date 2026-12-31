@@ -444,6 +444,7 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	lease.IO = truthy(req["io"])
 	lease.ExclusiveMemory = truthy(req["exclusive_memory"])
 	lease.Reserve = truthy(req["reserve"])
+	lease.WSL = truthy(req["wsl"])
 	running := truthy(req["running"])
 	if truthy(req["resizable"]) && !running {
 		// The client runs the command in a scope of this name; the service
@@ -1097,6 +1098,7 @@ func (c *Coordinator) opCheck(req map[string]any, agent string) reply {
 		defMem = float64(IODefaultMem)
 	}
 	probe := &Lease{Cores: getFloat(req, "cores", 1), IO: io, Mem: int64(getFloat(req, "mem", defMem)),
+		WSL:             truthy(req["wsl"]),
 		ExclusiveMemory: truthy(req["exclusive_memory"]),
 		Exclusive:       truthy(req["exclusive"]), Locks: c.requestLocks(req, scoped, label),
 		ExclusiveLocks: scoped, Disk: sizeMap(req["disk"]), Expect: seconds, ExpectSource: source,

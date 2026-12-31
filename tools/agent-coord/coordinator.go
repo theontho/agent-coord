@@ -162,6 +162,7 @@ type Coordinator struct {
 	mountOf         func(path string) string
 	mountOfTimedOut func(path string) bool
 	privateTmp      func(leaseID, root string) string
+	treeHasWSL      func(pids []int) bool
 	loadAverage     func() []float64
 	now             func() float64
 	mono            func() float64
@@ -198,6 +199,10 @@ type Coordinator struct {
 	oomKills      map[string]int64 // largest oom_kill count seen per lease
 
 	vms          []VM
+	wslDetected  map[string]bool
+	wslLeaseCPU  map[string]float64
+	wslVMPrev    map[int]float64
+	wslCPUAt     float64
 	busy         float64 // cores busy host-wide (smoothed)
 	available    *int64  // memory available, as last measured
 	memorySample memorySample
@@ -431,9 +436,12 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 		warmupOnce: WarmupOnce, jobTelemetry: JobTelemetry, watchers: linux, memoryOnly: o.MemoryOnly,
 		alive: alive, processStart: processStart, signalProcess: signalProcess,
 		unitPID: unitPID, readPidfile: readPidfile, mountOf: mountOf, privateTmp: privateTmp,
+		treeHasWSL:  treeHasWSL,
 		loadAverage: loadAverage,
-		stderr:      func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
-		tel:         map[string]*telemetry{}, telGroups: map[string]map[string]bool{},
+		wslDetected: map[string]bool{}, wslLeaseCPU: map[string]float64{}, wslVMPrev: map[int]float64{},
+		wslCPUAt: math.Inf(-1),
+		stderr:   func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
+		tel:      map[string]*telemetry{}, telGroups: map[string]map[string]bool{},
 		telFoundAt: map[string]float64{}, gpuAt: math.Inf(-1),
 		bedside: o.Bedside, bedsideProcAt: math.Inf(-1),
 		memUse: map[string]int64{}, memPeak: map[string]int64{}, memStep: map[string]memStep{},

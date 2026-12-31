@@ -298,6 +298,93 @@ func hostBusy() (float64, float64) {
 	return (total - float64(filetime(idle))) / ticksPerSecond, total / ticksPerSecond
 }
 
+type winSysProc struct {
+	pid     int
+	parent  int
+	exe     string
+	cpuSecs float64
+	mem     int64
+}
+
+// querySystemProcesses reads the kernel process table via NtQuerySystemInformation
+// so CPU and memory of protected processes (such as vmmemWSL) are visible
+// without elevation.
+func querySystemProcesses() ([]winSysProc, error) {
+	size := 256 * 1024
+	for attempt := 0; attempt < 10; attempt++ {
+		buf := make([]byte, size)
+		var retLen uint32
+		err := win.NtQuerySystemInformation(win.SystemProcessInformation, unsafe.Pointer(&buf[0]), uint32(len(buf)), &retLen)
+		if err == nil {
+			var out []winSysProc
+			offset := 0
+			minSize := int(unsafe.Sizeof(win.SYSTEM_PROCESS_INFORMATION{}))
+			for offset+minSize <= len(buf) {
+				e := (*win.SYSTEM_PROCESS_INFORMATION)(unsafe.Add(unsafe.Pointer(&buf[0]), offset))
+				var exe string
+				if e.ImageName.Buffer != nil && e.ImageName.Length > 0 {
+					exe = e.ImageName.String()
+				}
+				out = append(out, winSysProc{
+					pid:     int(e.UniqueProcessID),
+					parent:  int(e.InheritedFromUniqueProcessID),
+					exe:     exe,
+					cpuSecs: float64(e.KernelTime+e.UserTime) / ticksPerSecond,
+					mem:     int64(max(e.WorkingSetSize, e.PrivatePageCount)),
+				})
+				if e.NextEntryOffset == 0 {
+					break
+				}
+				next := offset + int(e.NextEntryOffset)
+				if next <= offset || next >= len(buf) {
+					break
+				}
+				offset = next
+			}
+			return out, nil
+		}
+		if !errors.Is(err, win.STATUS_INFO_LENGTH_MISMATCH) {
+			return nil, err
+		}
+		nextSize := max(size*2, int(retLen)+64*1024)
+		if nextSize > 64*1024*1024 {
+			return nil, err
+		}
+		size = nextSize
+	}
+	return nil, errors.New("NtQuerySystemInformation: buffer size exceeded")
+}
+
+func vmKindForExe(exe string) (name string, ok bool) {
+	lower := strings.ToLower(exe)
+	switch {
+	case strings.HasPrefix(lower, "qemu-system"):
+		return strings.TrimSuffix(exe, filepath.Ext(exe)), true
+	case lower == "vmmem" || lower == "vmmem.exe":
+		return "hyper-v", true
+	case lower == "vmmemwsl" || lower == "vmmemwsl.exe":
+		return "wsl", true
+	default:
+		return "", false
+	}
+}
+
+func treeHasWSL(pids []int) bool {
+	if len(pids) == 0 {
+		return false
+	}
+	want := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		want[pid] = true
+	}
+	for _, p := range processes() {
+		if want[p.pid] && strings.EqualFold(p.exe, "wsl.exe") {
+			return true
+		}
+	}
+	return false
+}
+
 // measureVMs finds running QEMU guests and WSL2/Hyper-V worker processes
 // (vmmem).
 func measureVMs(sample float64) []VM {
@@ -308,18 +395,56 @@ func measureVMsCtx(ctx context.Context, sample float64) []VM {
 	if ctx.Err() != nil {
 		return nil
 	}
+	if beforeProcs, err := querySystemProcesses(); err == nil {
+		beforeByPID := make(map[int]winSysProc)
+		var guests []VM
+		for _, p := range beforeProcs {
+			if name, ok := vmKindForExe(p.exe); ok {
+				guests = append(guests, VM{PID: p.pid, Name: name})
+				beforeByPID[p.pid] = p
+			}
+		}
+		if len(guests) == 0 {
+			return []VM{}
+		}
+		afterProcs := beforeProcs
+		if sample > 0 {
+			if !sleepCtx(ctx, time.Duration(sample*float64(time.Second))) {
+				return nil
+			}
+			if snap, err := querySystemProcesses(); err == nil {
+				afterProcs = snap
+			}
+		}
+		afterByPID := make(map[int]winSysProc, len(afterProcs))
+		for _, p := range afterProcs {
+			afterByPID[p.pid] = p
+		}
+		out := []VM{}
+		for _, g := range guests {
+			after, ok := afterByPID[g.PID]
+			if !ok {
+				continue
+			}
+			if sample > 0 {
+				if before, ok := beforeByPID[g.PID]; ok {
+					delta := max(0.0, after.cpuSecs-before.cpuSecs)
+					g.Cores = round(delta/sample, 1)
+				}
+			}
+			g.CPUSeconds = after.cpuSecs
+			g.Mem = after.mem
+			if g.Mem != 0 || g.Cores != 0 || g.CPUSeconds != 0 {
+				out = append(out, g)
+			}
+		}
+		return out
+	}
+
 	var guests []VM
 	for _, p := range processes() {
-		name := strings.ToLower(p.exe)
-		switch {
-		case strings.HasPrefix(name, "qemu-system"):
-			guests = append(guests, VM{PID: p.pid, Name: strings.TrimSuffix(p.exe, filepath.Ext(p.exe))})
-		case name == "vmmem" || name == "vmmem.exe" || name == "vmmemwsl" || name == "vmmemwsl.exe":
-			kind := "hyper-v"
-			if strings.Contains(name, "wsl") {
-				kind = "wsl"
-			}
-			guests = append(guests, VM{PID: p.pid, Name: kind})
+		if name, ok := vmKindForExe(p.exe); ok {
+			guests = append(guests, VM{PID: p.pid, Name: name})
 		}
 	}
 	if len(guests) == 0 {
@@ -336,13 +461,16 @@ func measureVMsCtx(ctx context.Context, sample float64) []VM {
 	}
 	out := []VM{}
 	for i := range guests {
-		if after, ok := cpuSeconds(guests[i].PID, false); ok && before[i] != nil {
-			guests[i].Cores = round((after-*before[i])/sample, 1)
+		if after, ok := cpuSeconds(guests[i].PID, false); ok {
+			guests[i].CPUSeconds = after
+			if before[i] != nil && sample > 0 {
+				guests[i].Cores = round((after-*before[i])/sample, 1)
+			}
 		}
 		guests[i].Mem = footprint(guests[i].PID)
 		// Worker processes this user may not open measure as nothing: leave
 		// them to the available-memory check instead of listing zeros.
-		if guests[i].Mem != 0 || guests[i].Cores != 0 {
+		if guests[i].Mem != 0 || guests[i].Cores != 0 || guests[i].CPUSeconds != 0 {
 			out = append(out, guests[i])
 		}
 	}

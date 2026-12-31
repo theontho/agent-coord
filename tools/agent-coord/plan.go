@@ -291,7 +291,11 @@ func (p *planner) fits(req *Lease, empty bool) bool {
 	if headroom != 0 && p.outsideCores+usedCores+c.cpuClaim(req)+headroom > p.cores+c.eps() {
 		return false
 	}
-	return p.outsideMem+usedMem+c.memClaim(req) <= p.mem
+	memNeed := c.memClaim(req)
+	if req.WSL {
+		memNeed -= min(memNeed, c.unleasedWSLMem())
+	}
+	return p.outsideMem+usedMem+memNeed <= p.mem
 }
 
 // place finds req's start (no earlier than the clock) and adds it to the plan.
