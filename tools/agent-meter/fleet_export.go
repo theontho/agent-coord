@@ -64,7 +64,7 @@ func cmdFleetExport(a *Args) error {
 
 	var wg sync.WaitGroup
 
-	// 1. Local coord inbox (fast IPC, fail-fast retry=0).
+	// 1. Local coord inbox & registered agents (fast IPC, fail-fast retry=0).
 	wg.Add(1)
 	go func() {
 		defer restoreTerminalOnPanic()
@@ -75,6 +75,11 @@ func cmdFleetExport(a *Args) error {
 			writeVal("inbox", inb)
 		} else {
 			writeRaw("inbox", nil)
+		}
+		if ag, err := callFn(map[string]any{"op": "agents"}, "", 0); err == nil && ag != nil && ag["error"] == nil {
+			writeVal("agents", ag)
+		} else {
+			writeRaw("agents", nil)
 		}
 	}()
 

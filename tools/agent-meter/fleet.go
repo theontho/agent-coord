@@ -289,6 +289,10 @@ type FleetSnapshot struct {
 	Leases        []map[string]any       `json:"leases,omitempty"`
 	Queue         []map[string]any       `json:"queue,omitempty"`
 	Locks         []map[string]any       `json:"locks,omitempty"`
+	Ports         []TuiPortBlock         `json:"ports,omitempty"`
+	DiskPools     []TuiDiskPool          `json:"disk_pools,omitempty"`
+	DiskMounts    []TuiDiskMount         `json:"disk_mounts,omitempty"`
+	Agents        []TuiRegisteredAgent   `json:"agents,omitempty"`
 	RecentJobs    []TuiJobSummary        `json:"recent_jobs,omitempty"`
 	JobsPower     *TuiPowerTotals        `json:"jobs_power,omitempty"`
 	InboxMessages []TuiInboxMessage      `json:"inbox_messages,omitempty"`
@@ -913,6 +917,7 @@ type fleetRemotePayload struct {
 	Jobs    json.RawMessage `json:"jobs,omitempty"`
 	Inbox   json.RawMessage `json:"inbox,omitempty"`
 	Alerts  json.RawMessage `json:"alerts,omitempty"`
+	Agents  json.RawMessage `json:"agents,omitempty"`
 
 	partial bool // cut off before the end
 }
@@ -943,6 +948,10 @@ type fleetHostResult struct {
 	leases        []map[string]any
 	queue         []map[string]any
 	locks         []map[string]any
+	ports         []TuiPortBlock
+	diskPools     []TuiDiskPool
+	diskMounts    []TuiDiskMount
+	agents        []TuiRegisteredAgent
 	recentJobs    []TuiJobSummary
 	jobsPower     TuiPowerTotals
 	inboxMessages []TuiInboxMessage
@@ -1313,6 +1322,18 @@ func collectLocalFleetHost(_ context.Context, cfg *ElasticConfig, opts FleetOpti
 		localSt = st
 		populateSummaryFromStatus(&res.summary, st)
 		res.leases, res.queue, res.locks = extractHostStatusItems(st, hostLabel)
+		shortH := shortFleetHost(hostLabel)
+		res.ports = extractStatusPorts(st, shortH)
+		res.diskPools = extractStatusDiskPools(st, shortH)
+		res.diskMounts = extractStatusDiskMounts(st, shortH)
+		if ags, aerr := tuiFetchAgentsFn(); aerr == "" && len(ags) > 0 {
+			for i := range ags {
+				if ags[i].Host == "" {
+					ags[i].Host = shortH
+				}
+			}
+			res.agents = ags
+		}
 		res.summary.LeasesCount = len(res.leases)
 		res.summary.QueueCount = len(res.queue)
 		res.summary.LocksCount = len(res.locks)
@@ -1501,6 +1522,18 @@ func collectRemoteFleetHost(ctx context.Context, host string, opts FleetOptions,
 	}
 	populateSummaryFromStatus(&res.summary, payload.Status)
 	res.leases, res.queue, res.locks = extractHostStatusItems(payload.Status, host)
+	shortH := shortFleetHost(host)
+	res.ports = extractStatusPorts(payload.Status, shortH)
+	res.diskPools = extractStatusDiskPools(payload.Status, shortH)
+	res.diskMounts = extractStatusDiskMounts(payload.Status, shortH)
+	if len(payload.Agents) > 0 {
+		var agResp struct {
+			Agents []map[string]any `json:"agents"`
+		}
+		if json.Unmarshal(payload.Agents, &agResp) == nil && len(agResp.Agents) > 0 {
+			res.agents = parseAgentsFromStatusList(agResp.Agents, shortH)
+		}
+	}
 	res.summary.LeasesCount = len(res.leases)
 	res.summary.QueueCount = len(res.queue)
 	res.summary.LocksCount = len(res.locks)
@@ -3962,6 +3995,10 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	var allLeases []map[string]any
 	var allQueue []map[string]any
 	var allLocks []map[string]any
+	var allPorts []TuiPortBlock
+	var allDiskPools []TuiDiskPool
+	var allDiskMounts []TuiDiskMount
+	var allAgents []TuiRegisteredAgent
 
 	for _, r := range results {
 		snap.Hosts = append(snap.Hosts, r.summary)
@@ -4031,6 +4068,18 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 		if len(r.locks) > 0 {
 			allLocks = append(allLocks, r.locks...)
 		}
+		if len(r.ports) > 0 {
+			allPorts = append(allPorts, r.ports...)
+		}
+		if len(r.diskPools) > 0 {
+			allDiskPools = append(allDiskPools, r.diskPools...)
+		}
+		if len(r.diskMounts) > 0 {
+			allDiskMounts = append(allDiskMounts, r.diskMounts...)
+		}
+		if len(r.agents) > 0 {
+			allAgents = append(allAgents, r.agents...)
+		}
 		if len(r.recentJobs) > 0 {
 			recentJobSets = append(recentJobSets, r.recentJobs)
 		}
@@ -4098,6 +4147,10 @@ func CollectFleet(ctx context.Context, cfg *ElasticConfig, opts FleetOptions) Fl
 	snap.Leases = allLeases
 	snap.Queue = allQueue
 	snap.Locks = allLocks
+	snap.Ports = allPorts
+	snap.DiskPools = allDiskPools
+	snap.DiskMounts = allDiskMounts
+	snap.Agents = allAgents
 	snap.RecentJobs = MergeFleetRecentJobs(recentJobSets, 100)
 	if hasFleetJobsPower {
 		snap.JobsPower = &fleetJobsPower
