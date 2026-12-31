@@ -520,11 +520,17 @@ type tuiCleanRestKey struct {
 	bedsideErr    string
 	storageErr    string
 	fleetErr      string
+	agentsErr     string
+	peaksErr      string
+	reportErr     string
 	fleet         *FleetSnapshot
 	storage       *AgentStorageReport
 	numSessions   int
 	numJobs       int
 	numUsageRows  int
+	numAgents     int
+	numPeaks      int
+	numReport     int
 	sessionSeries *TuiSessionSeries
 	jobSeries     *TuiJobSeries
 	sessionID     string
@@ -1333,6 +1339,33 @@ func cleanFleetSnapshot(fs *FleetSnapshot, snap *tuiSnapshot, syncJobs, syncInbo
 			ch = true
 		}
 	}
+	if len(cp.Ports) > 0 {
+		if pts, pc := cleanSlice(cp.Ports, func(p *TuiPortBlock) bool {
+			return strIsClean(p.Host, false) && strIsClean(p.Agent, false) && strIsClean(p.Lease, false) && strIsClean(p.Cwd, false)
+		}, func(p *TuiPortBlock) bool {
+			c := cleanStrField(&p.Host, false)
+			c = cleanStrField(&p.Agent, false) || c
+			c = cleanStrField(&p.Lease, false) || c
+			return cleanStrField(&p.Cwd, false) || c
+		}); pc {
+			cp.Ports = pts
+			ch = true
+		}
+	}
+	if len(cp.Agents) > 0 {
+		if ags, ac := cleanSlice(cp.Agents, func(a *TuiRegisteredAgent) bool {
+			return strIsClean(a.Host, false) && strIsClean(a.Name, false) && strIsClean(a.CLI, false) && strIsClean(a.Cwd, false) && strIsClean(a.Cgroup, false)
+		}, func(a *TuiRegisteredAgent) bool {
+			c := cleanStrField(&a.Host, false)
+			c = cleanStrField(&a.Name, false) || c
+			c = cleanStrField(&a.CLI, false) || c
+			c = cleanStrField(&a.Cwd, false) || c
+			return cleanStrField(&a.Cgroup, false) || c
+		}); ac {
+			cp.Agents = ags
+			ch = true
+		}
+	}
 	if !ch {
 		return fs, false
 	}
@@ -1519,11 +1552,17 @@ func (m *tuiModel) displayCleanRestKey() tuiCleanRestKey {
 		bedsideErr:    m.snap.bedsideErr,
 		storageErr:    m.snap.storageErr,
 		fleetErr:      m.snap.fleetErr,
+		agentsErr:     m.snap.agentsErr,
+		peaksErr:      m.snap.peaksErr,
+		reportErr:     m.snap.reportErr,
 		fleet:         m.snap.fleet,
 		storage:       m.snap.storage,
 		numSessions:   len(m.snap.linked.Sessions),
 		numJobs:       len(m.snap.recentJobs),
 		numUsageRows:  len(m.snap.usage.Rows),
+		numAgents:     len(m.snap.agents),
+		numPeaks:      len(m.snap.peaks),
+		numReport:     len(m.snap.reportGroups),
 		sessionSeries: m.sessionViewSeries,
 		jobSeries:     m.jobViewSeries,
 		sessionID:     m.sessionViewSession.Session,
@@ -1595,6 +1634,35 @@ func (m *tuiModel) cleanDisplayData() {
 		cleanStrField(&m.snap.bedsideErr, false)
 		cleanStrField(&m.snap.storageErr, false)
 		cleanStrField(&m.snap.fleetErr, false)
+		cleanStrField(&m.snap.agentsErr, false)
+		cleanStrField(&m.snap.peaksErr, false)
+		cleanStrField(&m.snap.reportErr, false)
+		if ags, ch := cleanSlice(m.snap.agents, func(a *TuiRegisteredAgent) bool {
+			return strIsClean(a.Host, false) && strIsClean(a.Name, false) && strIsClean(a.CLI, false) && strIsClean(a.Cwd, false) && strIsClean(a.Cgroup, false)
+		}, func(a *TuiRegisteredAgent) bool {
+			c := cleanStrField(&a.Host, false)
+			c = cleanStrField(&a.Name, false) || c
+			c = cleanStrField(&a.CLI, false) || c
+			c = cleanStrField(&a.Cwd, false) || c
+			return cleanStrField(&a.Cgroup, false) || c
+		}); ch {
+			m.snap.agents = ags
+		}
+		if pks, ch := cleanSlice(m.snap.peaks, func(p *TuiSizingPeak) bool {
+			return strIsClean(p.Label, false)
+		}, func(p *TuiSizingPeak) bool {
+			return cleanStrField(&p.Label, false)
+		}); ch {
+			m.snap.peaks = pks
+		}
+		if rgs, ch := cleanSlice(m.snap.reportGroups, func(g *TuiReportGroup) bool {
+			return strIsClean(g.Group, false) && strIsClean(g.Currency, false)
+		}, func(g *TuiReportGroup) bool {
+			c := cleanStrField(&g.Group, false)
+			return cleanStrField(&g.Currency, false) || c
+		}); ch {
+			m.snap.reportGroups = rgs
+		}
 		cleanStrField(&m.snap.usageBy, false)
 		cleanStrField(&m.snap.usageAgent, false)
 		cleanStrField(&m.snap.usageSince, false)

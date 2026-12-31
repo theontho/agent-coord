@@ -563,6 +563,9 @@ func TestTuiTrueEmptyStatesWhenLoadedCleanly(t *testing.T) {
 		loadedBedside:       true,
 		bedsideSince:        "7d",
 		loadedStorage:       true,
+		loadedAgents:        true,
+		loadedPeaks:         true,
+		loadedReport:        true,
 		status: map[string]any{
 			"capacity": map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},
 			"free":     map[string]any{"cores": 12.0, "mem": float64(64 * GiB)},

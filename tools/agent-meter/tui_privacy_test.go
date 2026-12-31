@@ -20,12 +20,12 @@ var publicFields = wordSet(`Kind Provider State Status Model TopModel Currency C
 	PeriodLabel HumanBytes Agent.AgentStorageEntry By AgentFilter UnpricedModels Event Why Stage Date Day
 	usageBy usageAgent usageSince linkedSince linkedAgent jobsSince bedsideSince bedsideAgent PaceText
 	Name.QuotaWindow Name.QuotaBreakdown Key.agent Plan.AccountQuota Local
-	kind state event currency`)
+	kind state event currency FS reportBy`)
 
 // Free text is scrubbed of addresses and paths, not replaced.
 var freeTextFields = wordSet(`Note Error Summary Text Detail Subject Warnings InboxErr AlertsErr Plan.OrgCreditAccount
 	statusErr usageErr linkedErr jobsErr bedsideErr quotaErr orgCreditsErr storageErr fleetErr inboxErr alertsErr
-	detail subject`)
+	agentsErr peaksErr reportErr detail subject`)
 
 // Lease IDs are shown at level 1.
 var idFields = wordSet(`ID id Lease lease`)

@@ -1131,6 +1131,7 @@ func (r *tuiPrivacyRedactor) redactStatus(status map[string]any) map[string]any 
 		st["locks"] = cp
 	}
 	items("queue") // last: reasons name the holders
+	r.redactStatusExtras(status, st)
 	switch als := status["alerts"].(type) {
 	case []*Alert:
 		st["alerts"] = redactEach(als, func(a *Alert) *Alert {
@@ -1350,6 +1351,10 @@ func (r *tuiPrivacyRedactor) redactFleet(fs FleetSnapshot, orig *tuiSnapshot, ou
 	fs.Leases = redactEach(fs.Leases, r.redactStatusItem)
 	fs.Locks = redactEach(fs.Locks, r.redactLock)
 	fs.Queue = redactEach(fs.Queue, r.redactStatusItem) // after the holders its reasons name
+	fs.Ports = redactEach(fs.Ports, r.redactPortBlock)
+	fs.DiskPools = redactEach(fs.DiskPools, r.redactDiskPool)
+	fs.DiskMounts = redactEach(fs.DiskMounts, r.redactDiskMount)
+	fs.Agents = redactEach(fs.Agents, r.redactRegisteredAgent)
 	if orig != nil && out != nil && sameSliceHeader(orig.recentJobs, fs.RecentJobs) {
 		fs.RecentJobs = out.recentJobs
 	} else {
@@ -1447,6 +1452,9 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.fleetErr = r.scrubText(snap.fleetErr)
 	out.inboxErr = r.scrubText(snap.inboxErr)
 	out.alertsErr = r.scrubText(snap.alertsErr)
+	out.agentsErr = r.scrubText(snap.agentsErr)
+	out.peaksErr = r.scrubText(snap.peaksErr)
+	out.reportErr = r.scrubText(snap.reportErr)
 
 	// Coordinator status.
 	if snap.status != nil {
@@ -1499,6 +1507,11 @@ func tuiRedactSnapshotWithPeers(snap tuiSnapshot, level int, usageBy string, ext
 	out.jobsPower = r.redactPower(snap.jobsPower)
 	out.inboxMessages = redactEach(snap.inboxMessages, r.redactMessage)
 	out.alerts = redactEach(snap.alerts, r.redactAlert)
+	out.agents = redactEach(snap.agents, r.redactRegisteredAgent)
+	out.peaks = redactEach(snap.peaks, r.redactSizingPeak)
+	out.reportGroups = redactEach(snap.reportGroups, func(g TuiReportGroup) TuiReportGroup {
+		return r.redactReportGroup(g, snap.reportBy)
+	})
 	if snap.fleet != nil {
 		out.fleet = r.redactFleet(*snap.fleet, &snap, &out)
 	}

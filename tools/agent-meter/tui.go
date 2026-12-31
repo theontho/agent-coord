@@ -215,12 +215,25 @@ type tuiSnapshot struct {
 	alertsFleet         bool
 	alertsErr           string
 	alerts              []TuiAlertItem
+	loadedAgents        bool
+	agentsErr           string
+	agents              []TuiRegisteredAgent
+	loadedPeaks         bool
+	peaksErr            string
+	peaks               []TuiSizingPeak
+	loadedReport        bool
+	reportErr           string
+	reportBy            string
+	reportGroups        []TuiReportGroup
 }
 
 type tuiRedactBaseKey struct {
 	otherGen      uint64
 	inboxGen      uint64
 	quotaGen      uint64
+	loadedAgents  bool
+	loadedPeaks   bool
+	loadedReport  bool
 	privacy       int
 	usageBy       string
 	fleetEnabled  bool
@@ -237,6 +250,10 @@ type tuiRedactBaseKey struct {
 	fleetErr      string
 	inboxErr      string
 	alertsErr     string
+	agentsErr     string
+	peaksErr      string
+	reportErr     string
+	reportBy      string
 	orgCredits    *OrgCreditReport
 	fleet         *FleetSnapshot
 	storage       *AgentStorageReport
@@ -247,6 +264,9 @@ type tuiRedactBaseKey struct {
 	numInbox      int
 	numAlerts     int
 	numUnread     int
+	numAgents     int
+	numPeaks      int
+	numReport     int
 }
 
 type tuiRedactCacheKey struct {
@@ -256,6 +276,9 @@ type tuiRedactCacheKey struct {
 	inboxGen      uint64
 	quotaGen      uint64
 	loadedStatus  bool
+	loadedAgents  bool
+	loadedPeaks   bool
+	loadedReport  bool
 	privacy       int
 	usageBy       string
 	fleetEnabled  bool
@@ -273,6 +296,10 @@ type tuiRedactCacheKey struct {
 	fleetErr      string
 	inboxErr      string
 	alertsErr     string
+	agentsErr     string
+	peaksErr      string
+	reportErr     string
+	reportBy      string
 	orgCredits    *OrgCreditReport
 	fleet         *FleetSnapshot
 	storage       *AgentStorageReport
@@ -283,6 +310,9 @@ type tuiRedactCacheKey struct {
 	numInbox      int
 	numAlerts     int
 	numUnread     int
+	numAgents     int
+	numPeaks      int
+	numReport     int
 }
 
 func (k tuiRedactCacheKey) base() tuiRedactBaseKey {
@@ -290,6 +320,9 @@ func (k tuiRedactCacheKey) base() tuiRedactBaseKey {
 		otherGen:      k.otherGen,
 		inboxGen:      k.inboxGen,
 		quotaGen:      k.quotaGen,
+		loadedAgents:  k.loadedAgents,
+		loadedPeaks:   k.loadedPeaks,
+		loadedReport:  k.loadedReport,
 		privacy:       k.privacy,
 		usageBy:       k.usageBy,
 		fleetEnabled:  k.fleetEnabled,
@@ -306,6 +339,10 @@ func (k tuiRedactCacheKey) base() tuiRedactBaseKey {
 		fleetErr:      k.fleetErr,
 		inboxErr:      k.inboxErr,
 		alertsErr:     k.alertsErr,
+		agentsErr:     k.agentsErr,
+		peaksErr:      k.peaksErr,
+		reportErr:     k.reportErr,
+		reportBy:      k.reportBy,
 		orgCredits:    k.orgCredits,
 		fleet:         k.fleet,
 		storage:       k.storage,
@@ -316,6 +353,9 @@ func (k tuiRedactCacheKey) base() tuiRedactBaseKey {
 		numInbox:      k.numInbox,
 		numAlerts:     k.numAlerts,
 		numUnread:     k.numUnread,
+		numAgents:     k.numAgents,
+		numPeaks:      k.numPeaks,
+		numReport:     k.numReport,
 	}
 }
 
@@ -479,6 +519,18 @@ type tuiModel struct {
 	localOrgCreditsErr      string
 	peerRollups             map[string]UsageRollup
 	usageNeedsResync        bool
+	refreshingAgents        bool
+	refreshingPeaks         bool
+	refreshingReport        bool
+	statusNeedsRefresh      bool
+	coordConfirm            tuiCoordConfirmModal
+	coordWhy                tuiCoordWhyModal
+	coordCheck              tuiCoordCheckModal
+	coordPeaks              tuiCoordPeaksModal
+	coordWhyNeedsFetch      bool
+	coordCheckNeedsFetch    bool
+	coordPeaksNeedsFetch    bool
+	coordReportNeedsFetch   bool
 	notice                  string
 	devBar                  string
 	devBarLoc               *time.Location
@@ -564,6 +616,9 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		inboxGen:      m.inboxGen,
 		quotaGen:      m.quotaGen,
 		loadedStatus:  m.snap.loadedStatus,
+		loadedAgents:  m.snap.loadedAgents,
+		loadedPeaks:   m.snap.loadedPeaks,
+		loadedReport:  m.snap.loadedReport,
 		privacy:       m.privacy,
 		usageBy:       m.usageBy(),
 		fleetEnabled:  m.fleetEnabled,
@@ -581,6 +636,10 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		fleetErr:      m.snap.fleetErr,
 		inboxErr:      m.snap.inboxErr,
 		alertsErr:     m.snap.alertsErr,
+		agentsErr:     m.snap.agentsErr,
+		peaksErr:      m.snap.peaksErr,
+		reportErr:     m.snap.reportErr,
+		reportBy:      m.snap.reportBy,
 		orgCredits:    m.snap.orgCredits,
 		fleet:         m.snap.fleet,
 		storage:       m.snap.storage,
@@ -591,6 +650,9 @@ func (m *tuiModel) redactCacheKey() tuiRedactCacheKey {
 		numInbox:      len(m.snap.inboxMessages),
 		numAlerts:     len(m.snap.alerts),
 		numUnread:     unread,
+		numAgents:     len(m.snap.agents),
+		numPeaks:      len(m.snap.peaks),
+		numReport:     len(m.snap.reportGroups),
 	}
 }
 
@@ -2012,6 +2074,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 	if m.inboxComposeOpen {
 		return m.handleInboxComposeKey(ev)
 	}
+	if m.hasActiveCoordModal() {
+		return m.handleCoordModalKey(ev)
+	}
 	if m.showHosts {
 		return m.handleHostsKey(ev)
 	}
@@ -2398,6 +2463,29 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 			if m.tab == tuiTabInbox {
 				m.toggleInboxUnreadFilter()
 				return false, false, false
+			} else if m.tab == tuiTabLeases {
+				m.openCoordUnlock()
+				return false, false, false
+			}
+		case 'y':
+			if m.tab == tuiTabLeases {
+				m.openCoordWhy()
+				return false, false, false
+			}
+		case 'C':
+			if m.tab == tuiTabLeases {
+				m.openCoordCheck()
+				return false, false, false
+			}
+		case 'P':
+			if m.tab == tuiTabLeases {
+				m.openCoordPeaks()
+				return false, false, false
+			}
+		case 'x':
+			if m.tab == tuiTabLeases {
+				m.openCoordRelease()
+				return false, false, false
 			}
 		case 'm', 'n':
 			if m.tab == tuiTabInbox {
@@ -2427,6 +2515,9 @@ func (m *tuiModel) handleKey(ev tuiKeyEvent) (requery bool, refresh bool, forceQ
 		case 'd':
 			if m.tab == tuiTabUsage {
 				m.toggleTrendInspect()
+			} else if m.tab == tuiTabLeases {
+				m.openCoordDemote()
+				return false, false, false
 			}
 		case 'c':
 			m.chartByCost = !m.chartByCost
@@ -4555,6 +4646,9 @@ func (m *tuiModel) renderFrameContent(width, height int, useColor bool) string {
 		blocks := m.renderHostsBlocks(width, bodyH, pal, origFleet)
 		body = tuiRenderViewport(blocks, &m.hostsScroll, m.autoReveal, m.hostsCursor, bodyStartRow, bodyH, width, &m.layout)
 		m.autoReveal = false
+	} else if m.hasActiveCoordModal() {
+		blocks := m.renderCoordModalBlocks(width, bodyH, pal, redactor)
+		body = tuiRenderViewport(blocks, new(int), false, -1, bodyStartRow, bodyH, width, &m.layout)
 	} else if m.showHelp {
 		blocks := m.renderHelpBlocks(width, bodyH, pal)
 		body = tuiRenderViewport(blocks, &m.helpScroll, false, -1, bodyStartRow, bodyH, width, &m.layout)
@@ -4940,6 +5034,31 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		}
 		return pal.dim + tuiTrimKeyHints(keys, width) + pal.reset
 	}
+	if m.hasActiveCoordModal() {
+		var keys string
+		switch {
+		case m.coordConfirm.open && m.coordConfirm.pickLock:
+			keys = "j/k:select lock  Enter:choose  Esc/q:cancel"
+			if width < 76 {
+				keys = "j/k Enter:pick Esc:cancel"
+			}
+		case m.coordConfirm.open:
+			keys = "y/Enter:confirm  n/Esc:cancel"
+		case m.coordWhy.open:
+			keys = "j/k:scroll  r:re-run  Esc/q:close"
+		case m.coordCheck.open:
+			keys = "Tab:field  Space:exclusive  Enter:run check  Esc:close"
+			if width < 76 {
+				keys = "Tab Spc Enter:run Esc:close"
+			}
+		case m.coordPeaks.open:
+			keys = "Tab:Peaks/Report  b:group  j/k:scroll  r:reload  Esc/q:close"
+			if width < 76 {
+				keys = "Tab:mode b:by j/k r Esc"
+			}
+		}
+		return renderWithNotice(keys)
+	}
 	scrollCue := m.footerScrollCue(width, pal)
 	if m.showHosts {
 		keys := "j/k select  Enter/d/c disconnect/reconnect  r retry  Esc/H close"
@@ -5003,7 +5122,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 		case tuiTabQuotas:
 			keys = "↵:info R:live H:hid" + fShort + pShort + " r ? q"
 		case tuiTabLeases:
-			keys = "↵:graphs i:info j/k w" + fShort + pShort + " ? q"
+			keys = "↵:graphs y:why C:chk P:pks x:rel u:unlk d:dem" + fShort + pShort + " ? q"
 		case tuiTabInbox:
 			keys = "↵:msg m:send u:unrd a:flt" + fShort + pShort + " r ? q"
 		}
@@ -5028,7 +5147,7 @@ func (m *tuiModel) renderFooter(width int, pal tuiPalette) string {
 			}
 			keys = "Enter:details  R:live-refresh  " + hiddenHint + fleetHint + privHint + "  r:reload  j/k select  ? help  q quit"
 		case tuiTabLeases:
-			keys = "Enter:job-graphs  i:info  j/k select  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  1-6 views  ? help  q quit"
+			keys = "Enter:graphs  i:info  y:why  C:check  P:peaks/rpt  x:release  u:unlock  d:demote  w:" + m.sinceLabel() + fleetHint + privHint + "  r:refresh  ? help  q quit"
 		case tuiTabInbox:
 			keys = "Enter:details  m:send/reply  u:unread  a:filter(" + m.displayInboxFilterLabel() + ")  j/k select" + fleetHint + privHint + "  r:refresh  ? help  q quit"
 		}
@@ -5105,6 +5224,8 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 		rightEntries := [][2]string{
 			{"Enter / Spc", "Sessions: deep-dive · Jobs: graphs · Inbox: msg"},
 			{"", "Session View: Enter subagent card / job graphs"},
+			{"y / C / P", "Jobs: why waits · check dry-run · peaks & report"},
+			{"x / u / d", "Jobs: release lease · unlock lock · demote excl"},
 			{"i / H", "Toggle inline details / Quotas hidden accounts"},
 			{"m / u", "Inbox: compose/reply message · toggle unread"},
 			{"Esc", "Close composer / view / drawer / back out"},
@@ -5142,6 +5263,8 @@ func (m *tuiModel) renderHelpBlocks(width, height int, pal tuiPalette) []tuiVBlo
 			{"J/K, ^d/^u", "Scroll viewport down / up"},
 			{"PgUp/PgDn", "Page scroll   |   g / G  Top / bottom"},
 			{"Enter/Spc", "Deep-dive / Jobs graphs / Inbox message details"},
+			{"y / C / P", "Jobs: why waits · check dry-run · peaks & report"},
+			{"x / u / d", "Jobs: release lease · unlock lock · demote excl"},
 			{"m / u", "Inbox: send/reply message · toggle unread filter"},
 			{"i", "Toggle inline details drawer"},
 			{"Esc/RClick", "Close composer / view / drawer / back"},
@@ -10136,6 +10259,7 @@ func (m *tuiModel) renderLeasesBlocks(width, height int, pal tuiPalette) []tuiVB
 			lines: tuiBox("Named Locks"+fleetTag, fmt.Sprintf("%d held", len(locks)), lkLines, width, pal),
 		})
 	}
+	blocks = append(blocks, m.renderCoordExtrasBlocks(width, pal)...)
 	return blocks
 }
 
@@ -10356,6 +10480,8 @@ func cmdTUI(a *Args) error {
 		}
 		m.snap.status, m.snap.statusErr = tuiFetchStatus()
 		m.snap.loadedStatus = true
+		m.snap.agents, m.snap.agentsErr = tuiFetchAgentsFn()
+		m.snap.loadedAgents = true
 		localMsgs, localInboxErr, localAlerts, localAlertsErr := tuiFetchInboxFn(m.sinceSecs(), m.snap.status, now)
 		m.localInbox = localMsgs
 		m.localLoadedInbox = true
@@ -10463,6 +10589,61 @@ func cmdTUI(a *Args) error {
 			m.inboxNeedsRefresh = false
 			msgs, ierr, als, aerr := tuiFetchInboxFn(m.sinceSecs(), m.snap.status, now)
 			m.applyInboxMsg(tuiInboxMsg{messages: msgs, inboxErr: ierr, alerts: als, alertsErr: aerr, now: now})
+		}
+		if m.statusNeedsRefresh {
+			m.statusNeedsRefresh = false
+			m.snap.status, m.snap.statusErr = tuiFetchStatus()
+			m.snap.loadedStatus = true
+			m.snap.agents, m.snap.agentsErr = tuiFetchAgentsFn()
+			m.snap.loadedAgents = true
+			m.bumpStatusGen()
+		}
+		if m.coordPeaksNeedsFetch {
+			m.coordPeaksNeedsFetch = false
+			m.snap.peaks, m.snap.peaksErr = tuiFetchPeaksFn()
+			m.snap.loadedPeaks = true
+		}
+		if m.coordReportNeedsFetch {
+			m.coordReportNeedsFetch = false
+			days := max(1, int(m.sinceSecs()+86399)/86400)
+			by := tuiReportByChoices[m.coordPeaks.byIdx]
+			m.snap.reportGroups, m.snap.reportErr = tuiFetchReportFn(days, by)
+			m.snap.reportBy = by
+			m.snap.loadedReport = true
+		}
+		if m.coordWhy.open && m.coordWhyNeedsFetch {
+			m.coordWhyNeedsFetch = false
+			res, werr := tuiCoordWhyFn(m.coordWhy.host, m.coordWhy.leaseID)
+			m.coordWhy.loading = false
+			m.coordWhy.result = res
+			if werr != nil {
+				m.coordWhy.errMsg = werr.Error()
+			}
+		}
+		if m.coordCheck.open && m.coordCheckNeedsFetch {
+			m.coordCheckNeedsFetch = false
+			cores, cerr := strconv.ParseFloat(strings.TrimSpace(m.coordCheck.cores), 64)
+			mem, merr := parseCoordMemInput(m.coordCheck.mem)
+			if cerr != nil || cores <= 0 {
+				m.coordCheck.loading = false
+				m.coordCheck.errMsg = "invalid --cores (e.g. 2 or 1.5)"
+			} else if merr != nil || mem <= 0 {
+				m.coordCheck.loading = false
+				m.coordCheck.errMsg = "invalid --mem (e.g. 4G or 512M)"
+			} else {
+				var locks []string
+				for _, tok := range strings.Split(m.coordCheck.locks, ",") {
+					if t := strings.TrimSpace(tok); t != "" {
+						locks = append(locks, t)
+					}
+				}
+				res, kerr := tuiCoordCheckFn(m.coordCheck.host, cores, mem, strings.TrimSpace(m.coordCheck.label), locks, m.coordCheck.exclusive)
+				m.coordCheck.loading = false
+				m.coordCheck.result = res
+				if kerr != nil {
+					m.coordCheck.errMsg = kerr.Error()
+				}
+			}
 		}
 		if m.sessionViewOpen && m.sessionViewNeedsFetch {
 			timeout := 4 * time.Second
@@ -10650,6 +10831,29 @@ func cmdTUI(a *Args) error {
 		events []QuotaHistoryEvent
 		err    string
 	}
+	type agentsMsg struct {
+		agents []TuiRegisteredAgent
+		err    string
+	}
+	type peaksMsg struct {
+		peaks []TuiSizingPeak
+		err   string
+	}
+	type reportMsg struct {
+		groups []TuiReportGroup
+		by     string
+		err    string
+	}
+	type whyMsg struct {
+		host    string
+		leaseID string
+		res     *TuiWhyResult
+		err     string
+	}
+	type checkMsg struct {
+		res *TuiCheckResult
+		err string
+	}
 
 	usageCh := make(chan tuiUsageMsg, 2)
 	quotaCh := make(chan quotaMsg, 2)
@@ -10658,6 +10862,11 @@ func cmdTUI(a *Args) error {
 	orgCreditsCh := make(chan orgCreditsMsg, 2)
 	statusCh := make(chan tuiStatusMsg, 2)
 	inboxCh := make(chan tuiInboxMsg, 2)
+	agentsCh := make(chan agentsMsg, 2)
+	peaksCh := make(chan peaksMsg, 2)
+	reportCh := make(chan reportMsg, 2)
+	whyCh := make(chan whyMsg, 2)
+	checkCh := make(chan checkMsg, 2)
 	storageCh := make(chan storageMsg, 1)
 	jobSeriesCh := make(chan jobSeriesMsg, 2)
 	sessionSeriesCh := make(chan sessionSeriesMsg, 2)
@@ -10831,6 +11040,98 @@ func cmdTUI(a *Args) error {
 			tuiSendOrCancel(tuiCtx, statusCh, tuiStatusMsg{st: st, err: serr, now: time.Now().Unix()})
 		}()
 	}
+	startAgentsRefresh := func() {
+		if m.refreshingAgents {
+			return
+		}
+		m.refreshingAgents = true
+		go func() {
+			defer restoreTerminalOnPanic()
+			ag, aerr := tuiFetchAgentsFn()
+			tuiSendOrCancel(tuiCtx, agentsCh, agentsMsg{agents: ag, err: aerr})
+		}()
+	}
+	startPeaksRefresh := func() {
+		if m.refreshingPeaks {
+			return
+		}
+		m.coordPeaksNeedsFetch = false
+		m.refreshingPeaks = true
+		go func() {
+			defer restoreTerminalOnPanic()
+			pk, perr := tuiFetchPeaksFn()
+			tuiSendOrCancel(tuiCtx, peaksCh, peaksMsg{peaks: pk, err: perr})
+		}()
+	}
+	startReportRefresh := func() {
+		if m.refreshingReport {
+			return
+		}
+		m.coordReportNeedsFetch = false
+		m.refreshingReport = true
+		days := max(1, int(m.sinceSecs()+86399)/86400)
+		by := tuiReportByChoices[m.coordPeaks.byIdx]
+		go func() {
+			defer restoreTerminalOnPanic()
+			gr, rerr := tuiFetchReportFn(days, by)
+			tuiSendOrCancel(tuiCtx, reportCh, reportMsg{groups: gr, by: by, err: rerr})
+		}()
+	}
+	startWhyFetch := func() {
+		if !m.coordWhy.open || !m.coordWhyNeedsFetch {
+			return
+		}
+		m.coordWhyNeedsFetch = false
+		m.coordWhy.loading = true
+		host := m.coordWhy.host
+		leaseID := m.coordWhy.leaseID
+		go func() {
+			defer restoreTerminalOnPanic()
+			res, err := tuiCoordWhyFn(host, leaseID)
+			errStr := ""
+			if err != nil {
+				errStr = err.Error()
+			}
+			tuiSendOrCancel(tuiCtx, whyCh, whyMsg{host: host, leaseID: leaseID, res: res, err: errStr})
+		}()
+	}
+	startCheckFetch := func() {
+		if !m.coordCheck.open || !m.coordCheckNeedsFetch {
+			return
+		}
+		m.coordCheckNeedsFetch = false
+		cores, cerr := strconv.ParseFloat(strings.TrimSpace(m.coordCheck.cores), 64)
+		if cerr != nil || cores <= 0 {
+			m.coordCheck.loading = false
+			m.coordCheck.errMsg = "invalid --cores (e.g. 2 or 1.5)"
+			return
+		}
+		mem, merr := parseCoordMemInput(m.coordCheck.mem)
+		if merr != nil || mem <= 0 {
+			m.coordCheck.loading = false
+			m.coordCheck.errMsg = "invalid --mem (e.g. 4G or 512M)"
+			return
+		}
+		var locks []string
+		for _, tok := range strings.Split(m.coordCheck.locks, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				locks = append(locks, t)
+			}
+		}
+		host := m.coordCheck.host
+		label := strings.TrimSpace(m.coordCheck.label)
+		excl := m.coordCheck.exclusive
+		m.coordCheck.loading = true
+		go func() {
+			defer restoreTerminalOnPanic()
+			res, err := tuiCoordCheckFn(host, cores, mem, label, locks, excl)
+			errStr := ""
+			if err != nil {
+				errStr = err.Error()
+			}
+			tuiSendOrCancel(tuiCtx, checkCh, checkMsg{res: res, err: errStr})
+		}()
+	}
 	startInboxRefresh := func() {
 		if m.refreshingInbox {
 			return
@@ -10995,6 +11296,7 @@ func cmdTUI(a *Args) error {
 	}
 
 	startStatusRefresh()
+	startAgentsRefresh()
 	startInboxRefresh()
 	startUsageRefresh(true, !hasCachedUsage)
 	startStorageScan()
@@ -11079,6 +11381,7 @@ func cmdTUI(a *Args) error {
 			}
 			clearRemoteBedsideCache()
 			startStatusRefresh()
+			startAgentsRefresh()
 			if m.detailOpen[tuiTabQuotas] {
 				m.quotaHistNeedsFetch = true
 			}
@@ -11121,6 +11424,23 @@ func cmdTUI(a *Args) error {
 		if m.inboxNeedsRefresh {
 			m.inboxNeedsRefresh = false
 			startInboxRefresh()
+		}
+		if m.statusNeedsRefresh {
+			m.statusNeedsRefresh = false
+			startStatusRefresh()
+			startAgentsRefresh()
+		}
+		if m.coordWhyNeedsFetch {
+			startWhyFetch()
+		}
+		if m.coordCheckNeedsFetch {
+			startCheckFetch()
+		}
+		if m.coordPeaksNeedsFetch {
+			startPeaksRefresh()
+		}
+		if m.coordReportNeedsFetch {
+			startReportRefresh()
 		}
 		if m.inboxNeedsFleetRefresh {
 			m.inboxNeedsFleetRefresh = false
@@ -11243,6 +11563,42 @@ func cmdTUI(a *Args) error {
 			if m.applyInboxMsg(msg) {
 				draw()
 			}
+		case msg := <-agentsCh:
+			m.refreshingAgents = false
+			m.snap.loadedAgents = true
+			m.snap.agents = msg.agents
+			m.snap.agentsErr = msg.err
+			m.bumpNonLinkedSnapGen()
+			draw()
+		case msg := <-peaksCh:
+			m.refreshingPeaks = false
+			m.snap.loadedPeaks = true
+			m.snap.peaks = msg.peaks
+			m.snap.peaksErr = msg.err
+			m.bumpNonLinkedSnapGen()
+			draw()
+		case msg := <-reportCh:
+			m.refreshingReport = false
+			m.snap.loadedReport = true
+			m.snap.reportGroups = msg.groups
+			m.snap.reportBy = msg.by
+			m.snap.reportErr = msg.err
+			m.bumpNonLinkedSnapGen()
+			draw()
+		case msg := <-whyCh:
+			if m.coordWhy.open && m.coordWhy.leaseID == msg.leaseID && m.coordWhy.host == msg.host {
+				m.coordWhy.loading = false
+				m.coordWhy.result = msg.res
+				m.coordWhy.errMsg = msg.err
+				draw()
+			}
+		case msg := <-checkCh:
+			if m.coordCheck.open {
+				m.coordCheck.loading = false
+				m.coordCheck.result = msg.res
+				m.coordCheck.errMsg = msg.err
+				draw()
+			}
 		case msg := <-storageCh:
 			m.refreshingStorage = false
 			m.snap.loadedStorage = true
@@ -11253,6 +11609,7 @@ func cmdTUI(a *Args) error {
 		case <-ticker.C:
 			tickCount++
 			startStatusRefresh()
+			startAgentsRefresh()
 			startInboxRefresh()
 			if tickCount%30 == 0 && !m.refreshingUsage {
 				startUsageRefresh(true, false)
