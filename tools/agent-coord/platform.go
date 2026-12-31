@@ -443,6 +443,24 @@ func normcase(path string) string {
 	return path
 }
 
+// normalizeWindowsMount canonicalizes a Windows drive volume root (e.g., "d:"
+// or "d:\" -> "D:\") while leaving UNC and non-drive paths intact.
+func normalizeWindowsMount(m string) string {
+	if len(m) >= 2 && m[1] == ':' {
+		drive := m[0]
+		if 'a' <= drive && drive <= 'z' {
+			drive -= 'a' - 'A'
+		}
+		if len(m) == 2 {
+			return string(drive) + `:\`
+		}
+		if drive != m[0] {
+			return string(drive) + m[1:]
+		}
+	}
+	return m
+}
+
 // outputOptions name where a command works or writes (output, temp, work dirs).
 var outputOptions = map[string]bool{
 	"-o": true, "-O": true, "--output": true, "--out": true, "--outdir": true, "--output-dir": true,

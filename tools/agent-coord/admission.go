@@ -897,6 +897,9 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 				if prevKind == "disk" {
 					return "disk", ""
 				}
+				if c.diskProbeTimedOut != nil && c.diskProbeTimedOut(mount) {
+					return "disk", fmt.Sprintf("free space on %s cannot be read (probe timed out after %s; slow I/O or a hung mount?)", mount, MountTimeout)
+				}
 				return "disk", fmt.Sprintf("free space on %s cannot be read (is the mount responding?)", mount)
 			}
 			if req.Disk[mount] > free {

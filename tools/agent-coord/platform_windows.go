@@ -378,11 +378,11 @@ func mountOf(path string) string {
 	if err == nil {
 		buf := make([]uint16, 1024)
 		if win.GetVolumePathName(name, &buf[0], uint32(len(buf))) == nil {
-			return win.UTF16ToString(buf)
+			return normalizeWindowsMount(win.UTF16ToString(buf))
 		}
 	}
 	if vol := filepath.VolumeName(full); vol != "" {
-		return vol + `\`
+		return normalizeWindowsMount(vol + `\`)
 	}
 	return full
 }

@@ -1379,9 +1379,13 @@ func orEmpty(list []string) []string {
 
 func leaseRequest(a *Args, pid int) map[string]any {
 	dir := cwd()
-	disk := map[string]any{}
+	diskTotals := map[string]int64{}
 	for _, d := range a.Disk {
-		disk[d.path] = d.size
+		diskTotals[d.path] += d.size
+	}
+	disk := map[string]any{}
+	for path, sz := range diskTotals {
+		disk[path] = sz
 	}
 	repo := a.Repo
 	if repo == "" {
@@ -1479,9 +1483,13 @@ func cmdPhase(a *Args) error {
 }
 
 func checkRequest(a *Args) map[string]any {
-	disk := map[string]any{}
+	diskTotals := map[string]int64{}
 	for _, d := range a.Disk {
-		disk[mountOf(d.path)] = d.size
+		diskTotals[mountOf(d.path)] += d.size
+	}
+	disk := map[string]any{}
+	for m, sz := range diskTotals {
+		disk[m] = sz
 	}
 	agent := a.Agent
 	if agent == "" {

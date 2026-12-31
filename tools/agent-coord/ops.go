@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,9 +36,105 @@ func (c *Coordinator) Handle(req map[string]any) reply {
 	return c.HandleContext(context.Background(), req)
 }
 
+// prewarmMounts probes multiple mounts concurrently outside c.mu so stale
+// or hung mounts do not serialize or block unrelated requests under the lock.
+func (c *Coordinator) prewarmMounts(mounts []string) {
+	if len(mounts) == 0 {
+		return
+	}
+	if len(mounts) == 1 {
+		c.diskFree(mounts[0])
+		return
+	}
+	var wg sync.WaitGroup
+	for _, m := range mounts {
+		wg.Add(1)
+		go func(mount string) {
+			defer wg.Done()
+			c.diskFree(mount)
+		}(m)
+	}
+	wg.Wait()
+}
+
+func (c *Coordinator) prewarmDiskProbes(req map[string]any) {
+	if c.mountOfTimedOut == nil && c.diskProbeTimedOut == nil {
+		return
+	}
+	op, _ := req["op"].(string)
+	switch op {
+	case "acquire":
+		diskMap := sizeMap(req["disk"])
+		if len(diskMap) == 0 {
+			return
+		}
+		paths := sortedKeys(diskMap)
+		seen := map[string]bool{}
+		var mounts []string
+		if len(paths) == 1 {
+			if m := c.mountOf(paths[0]); m != "" {
+				mounts = []string{m}
+			}
+		} else {
+			resolved := make([]string, len(paths))
+			var wg sync.WaitGroup
+			for i, p := range paths {
+				wg.Add(1)
+				go func(idx int, path string) {
+					defer wg.Done()
+					resolved[idx] = c.mountOf(path)
+				}(i, p)
+			}
+			wg.Wait()
+			for _, m := range resolved {
+				if m != "" && !seen[m] {
+					seen[m] = true
+					mounts = append(mounts, m)
+				}
+			}
+		}
+		if c.diskProbeTimedOut != nil {
+			c.prewarmMounts(mounts)
+		}
+	case "check":
+		if c.diskProbeTimedOut == nil {
+			return
+		}
+		diskMap := sizeMap(req["disk"])
+		if len(diskMap) > 0 {
+			c.prewarmMounts(sortedKeys(diskMap))
+		}
+	case "status", "why", "release":
+		if c.diskProbeTimedOut == nil {
+			return
+		}
+		c.mu.Lock()
+		seen := map[string]bool{}
+		if op == "status" {
+			for _, x := range c.State.Leases {
+				for m := range x.Disk {
+					seen[m] = true
+				}
+			}
+		}
+		if op == "status" || op == "why" || op == "release" {
+			for _, x := range c.State.Queue {
+				for m := range x.Disk {
+					seen[m] = true
+				}
+			}
+		}
+		c.mu.Unlock()
+		if len(seen) > 0 {
+			c.prewarmMounts(sortedKeys(seen))
+		}
+	}
+}
+
 // HandleContext is Handle with a cancellation context for long-poll waits
 // (cancelled immediately when the client disconnects).
 func (c *Coordinator) HandleContext(ctx context.Context, req map[string]any) reply {
+	c.prewarmDiskProbes(req)
 	out, staged := c.handle(req)
 	if wait := numOr(req, "wait", 0); wait > 0 && req["op"] == "poll" && c.coalesce && out["state"] == "waiting" {
 		if c.awaitChangeCtx(ctx, getStr(req, "id", ""), math.Min(wait, MaxPollWait)) {
@@ -307,9 +404,12 @@ func (c *Coordinator) opAcquire(req map[string]any, agent string) reply {
 	for path, size := range sizeMap(req["disk"]) {
 		mount := c.mountOf(path)
 		if mount == "" {
+			if c.mountOfTimedOut != nil && c.mountOfTimedOut(path) {
+				return errorReply("--disk %s: path probe timed out after %s (slow I/O or a hung mount?)", path, MountTimeout)
+			}
 			return errorReply("--disk %s: the path does not respond (a hung mount?)", path)
 		}
-		disk[mount] = size
+		disk[mount] += size
 	}
 	var diskSlotSize int64
 	if truthy(req["disk_slot_size"]) {

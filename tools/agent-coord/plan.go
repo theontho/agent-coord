@@ -62,6 +62,7 @@ type planner struct {
 	window           float64
 	diskFreeByMount  map[string]int64
 	diskFreeMeasured map[string]bool
+	diskUnreadable   map[string]bool
 }
 
 func (c *Coordinator) newPlannerWithCap(queueLen int) *planner {
@@ -234,8 +235,15 @@ func (p *planner) diskFree(mount string) int64 {
 		if p.diskFreeByMount == nil {
 			p.diskFreeByMount = map[string]int64{}
 			p.diskFreeMeasured = map[string]bool{}
+			p.diskUnreadable = map[string]bool{}
 		}
-		p.diskFreeByMount[mount] = p.c.diskFree(mount) + p.c.reservedDisk(mount)
+		read := p.c.diskFree(mount)
+		if read <= 0 {
+			p.diskUnreadable[mount] = true
+			p.diskFreeByMount[mount] = 0
+		} else {
+			p.diskFreeByMount[mount] = read + p.c.reservedDisk(mount)
+		}
 		p.diskFreeMeasured[mount] = true
 	}
 	return p.diskFreeByMount[mount]
@@ -271,7 +279,8 @@ func (p *planner) fits(req *Lease, empty bool) bool {
 		if !empty {
 			used = p.disk[mount]
 		}
-		if size > p.diskFree(mount)-used-DiskMargin {
+		avail := p.diskFree(mount)
+		if (size > 0 && p.diskUnreadable[mount]) || size > avail-used-DiskMargin {
 			return false
 		}
 	}

@@ -15,8 +15,9 @@ const (
 	MountStale   = 30 * time.Second // older than this, a mount that does not answer counts as unreadable
 )
 
-// MountTimeout is how long the first reading of a mount is waited for (var so tests can shorten it).
-var MountTimeout = time.Second
+// MountTimeout is how long a cold or stale mount probe is waited for before
+// reporting a timeout (var so tests can shorten it).
+var MountTimeout = 3 * time.Second
 
 type mountProbe struct {
 	read func(mount string) int64
@@ -25,9 +26,11 @@ type mountProbe struct {
 }
 
 type mountReading struct {
-	free int64
-	at   time.Time     // zero: none yet
-	busy chan struct{} // closed when the reading under way ends; nil: none is
+	free     int64
+	at       time.Time     // zero: none yet
+	busy     chan struct{} // closed when the reading under way ends; nil: none is
+	deadline time.Time     // when the in-flight reading times out
+	timedOut bool          // current in-flight reading already timed out
 }
 
 func newMountProbe(read func(string) int64) *mountProbe {
@@ -37,34 +40,46 @@ func newMountProbe(read func(string) int64) *mountProbe {
 // free is the mount's free bytes, 0 when it cannot be read (as diskFree).
 func (p *mountProbe) free(mount string) int64 {
 	p.mu.Lock()
+	now := time.Now()
 	r := p.last[mount]
 	if r == nil {
 		r = &mountReading{}
 		p.last[mount] = r
 	}
-	if r.busy == nil && (r.at.IsZero() || time.Since(r.at) >= MountReuse) {
+	if r.busy == nil && (r.at.IsZero() || now.Sub(r.at) >= MountReuse) {
 		done := make(chan struct{})
 		r.busy = done
+		r.deadline = now.Add(MountTimeout)
+		r.timedOut = false
 		go func() {
 			v := p.read(mount)
 			p.mu.Lock()
-			r.free, r.at, r.busy = v, time.Now(), nil
+			r.free, r.at, r.busy, r.timedOut = v, time.Now(), nil, false
 			p.mu.Unlock()
 			close(done)
 		}()
 	}
-	first, busy := r.at.IsZero(), r.busy
+	stale := r.at.IsZero() || now.Sub(r.at) >= MountStale
+	busy, deadline, timedOut := r.busy, r.deadline, r.timedOut
 	p.mu.Unlock()
-	if first && busy != nil {
-		timer := time.NewTimer(MountTimeout)
-		select {
-		case <-busy:
-			timer.Stop()
-		case <-timer.C:
-			// Answer "unreadable" from now on without waiting, until it responds.
+	if stale && busy != nil && !timedOut {
+		if wait := time.Until(deadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-busy:
+				timer.Stop()
+			case <-timer.C:
+				// Answer "unreadable" from now on without waiting, until it responds.
+				p.mu.Lock()
+				if r.busy == busy {
+					r.timedOut = true
+				}
+				p.mu.Unlock()
+			}
+		} else {
 			p.mu.Lock()
-			if r.at.IsZero() {
-				r.at = time.Now().Add(-MountStale)
+			if r.busy == busy {
+				r.timedOut = true
 			}
 			p.mu.Unlock()
 		}
@@ -77,10 +92,19 @@ func (p *mountProbe) free(mount string) int64 {
 	return r.free
 }
 
+func (p *mountProbe) timedOut(mount string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.last[mount]
+	return r != nil && r.busy != nil && r.timedOut
+}
+
 type mountOfReading struct {
-	mount string
-	at    time.Time     // zero: none yet
-	busy  chan struct{} // closed when the lookup under way ends; nil: none is
+	mount    string
+	at       time.Time     // zero: none yet
+	busy     chan struct{} // closed when the lookup under way ends; nil: none is
+	deadline time.Time     // when the in-flight lookup times out
+	timedOut bool          // current in-flight lookup already timed out
 }
 
 const maxMountOfInFlight = 32
@@ -92,12 +116,16 @@ type mountOfProbe struct {
 	inFlight int
 }
 
+func newMountOfProbe(mountOf func(string) string) *mountOfProbe {
+	return &mountOfProbe{read: mountOf, last: map[string]*mountOfReading{}}
+}
+
 func (p *mountOfProbe) lookup(path string) string {
 	p.mu.Lock()
+	now := time.Now()
 	r := p.last[path]
 	if r == nil {
 		if len(p.last) >= 512 {
-			now := time.Now()
 			for k, v := range p.last {
 				if v.busy == nil && !v.at.IsZero() && now.Sub(v.at) >= MountOfReuse {
 					delete(p.last, k)
@@ -121,10 +149,10 @@ func (p *mountOfProbe) lookup(path string) string {
 		r = &mountOfReading{}
 		p.last[path] = r
 	}
-	if r.busy == nil && (r.at.IsZero() || time.Since(r.at) >= MountOfReuse) {
+	if r.busy == nil && (r.at.IsZero() || now.Sub(r.at) >= MountOfReuse) {
 		if p.inFlight >= maxMountOfInFlight {
 			var mount string
-			if !r.at.IsZero() && time.Since(r.at) < MountStale {
+			if !r.at.IsZero() && now.Sub(r.at) < MountStale {
 				mount = r.mount
 			}
 			p.mu.Unlock()
@@ -132,29 +160,45 @@ func (p *mountOfProbe) lookup(path string) string {
 		}
 		done := make(chan struct{})
 		r.busy = done
+		r.deadline = now.Add(MountTimeout)
+		r.timedOut = false
 		p.inFlight++
 		go func() {
 			m := p.read(path)
 			p.mu.Lock()
-			r.mount, r.at, r.busy = m, time.Now(), nil
+			if m != "" {
+				r.mount, r.at = m, time.Now()
+			} else {
+				r.mount, r.at = "", time.Time{}
+			}
+			r.busy, r.timedOut = nil, false
 			p.inFlight--
 			p.mu.Unlock()
 			close(done)
 		}()
 	}
-	first, busy := r.at.IsZero(), r.busy
+	stale := r.at.IsZero() || now.Sub(r.at) >= MountStale
+	busy, deadline, timedOut := r.busy, r.deadline, r.timedOut
 	p.mu.Unlock()
-	if first && busy != nil {
-		timer := time.NewTimer(MountTimeout)
-		select {
-		case <-busy:
-			timer.Stop()
-		case <-timer.C:
-			// Answer "" from now on without waiting or spawning more goroutines,
-			// until the in-flight probe returns.
+	if stale && busy != nil && !timedOut {
+		if wait := time.Until(deadline); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-busy:
+				timer.Stop()
+			case <-timer.C:
+				// Answer "" from now on without waiting or spawning more goroutines,
+				// until the in-flight probe returns.
+				p.mu.Lock()
+				if r.busy == busy {
+					r.timedOut = true
+				}
+				p.mu.Unlock()
+			}
+		} else {
 			p.mu.Lock()
-			if r.at.IsZero() {
-				r.at = time.Now().Add(-MountStale)
+			if r.busy == busy {
+				r.timedOut = true
 			}
 			p.mu.Unlock()
 		}
@@ -167,9 +211,15 @@ func (p *mountOfProbe) lookup(path string) string {
 	return r.mount
 }
 
+func (p *mountOfProbe) timedOut(path string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	r := p.last[path]
+	return r != nil && r.busy != nil && r.timedOut
+}
+
 // boundedMountOf is mountOf with single-flight probing, TTL caching, and a
 // time limit: "" when the path hangs (without leaking goroutines).
 func boundedMountOf(mountOf func(string) string) func(string) string {
-	p := &mountOfProbe{read: mountOf, last: map[string]*mountOfReading{}}
-	return p.lookup
+	return newMountOfProbe(mountOf).lookup
 }
