@@ -739,8 +739,12 @@ func (c *Coordinator) Tick() {
 	}
 	c.mu.Lock()
 	leases, targets := []pair{}, []pair{}
+	diskMounts := map[string]bool{}
 	watchGPU := false
 	for _, x := range c.State.Leases {
+		for m := range x.Disk {
+			diskMounts[m] = true
+		}
 		if x.PID > 0 && x.MissingSince == nil {
 			leases = append(leases, pair{x.ID, x.PID})
 			if x.IO || len(c.exclusiveResources(x)) > 0 || x.MinCores > 0 || (x.Cores >= 2 && !x.IOHint) {
@@ -751,6 +755,11 @@ func (c *Coordinator) Tick() {
 			watchGPU = true
 		}
 	}
+	for _, x := range c.State.Queue {
+		for m := range x.Disk {
+			diskMounts[m] = true
+		}
+	}
 	// A waiting measurement must distinguish all backfill CPU from outside
 	// load, even for one-core jobs. The PID counters and trees are read for
 	// every lease below, so this adds no host probes.
@@ -758,6 +767,9 @@ func (c *Coordinator) Tick() {
 		targets = leases
 	}
 	c.mu.Unlock()
+	if c.diskProbeTimedOut != nil && len(diskMounts) > 0 {
+		c.prewarmMounts(sortedKeys(diskMounts))
+	}
 	now := c.mono()
 	pids := map[int]bool{}
 	for _, l := range leases {

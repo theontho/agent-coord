@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -223,4 +227,117 @@ func TestNormalizeWindowsMount(t *testing.T) {
 	assertEq(t, normalizeWindowsMount(`d:\sub\`), `D:\sub\`)
 	assertEq(t, normalizeWindowsMount(`\\server\share\`), `\\server\share\`)
 	assertEq(t, normalizeWindowsMount(`/home`), `/home`)
+}
+
+func TestPlannerZeroByteDiskStillChecksMargin(t *testing.T) {
+	f := newFixture(t)
+	f.c.diskFree = func(string) int64 { return 10 * GiB }
+	f.c.mountOf = func(string) string { return "/data" }
+	// 10 GiB free is below the 20 GiB DiskMargin, so even a 0-byte reservation is blocked.
+	chk := f.c.Handle(m("op", "check", "agent", "a", "cores", 1.0, "mem", gib(1),
+		"disk", m("/data", 0.0)))
+	assertEq(t, chk["ok"], any(false))
+	assertEq(t, chk["expected_start"], nil)
+}
+
+func TestRestartCanonicalizesWindowsDiskKeys(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	st := newState()
+	now := wallClock()
+	pid := os.Getpid()
+	st.Next = 3
+	st.Leases = []*Lease{{
+		ID: "L1", Agent: "a", PID: pid, Cores: 1, Mem: GiB, Label: "x",
+		Asked: now, Granted: &now, Running: true,
+		Disk: map[string]int64{`d:\`: 20 * GiB},
+	}}
+	st.Queue = []*Lease{{
+		ID: "L2", Agent: "b", PID: pid, Cores: 1, Mem: GiB, Label: "y",
+		Asked: now,
+		Disk:  map[string]int64{"d:": 5 * GiB},
+	}}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stateFile, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c := newCoordinator(stateFile, Options{
+		DiskFree: func(string) int64 { return 45 * GiB },
+		Capacity: func() (float64, int64) { return 8, 16 * GiB },
+	})
+	defer c.Flush()
+
+	assertEq(t, c.reservedDisk(`D:\`), int64(20*GiB))
+	assertEq(t, c.State.Queue[0].Disk[`D:\`], int64(5*GiB))
+	// 45 GiB free - 20 GiB reserved - 20 GiB margin = 5 GiB free; 10 GiB must wait.
+	chk := c.Handle(m("op", "check", "agent", "c", "cores", 1.0, "mem", GiB,
+		"disk", m(`D:\`, float64(10*GiB))))
+	assertEq(t, chk["ok"], any(false))
+}
+
+func TestStaleStatusProbesRunOutsideLockInParallel(t *testing.T) {
+	setConst(t, &MountTimeout, 50*time.Millisecond)
+	f := newFixture(t)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer closeRelease()
+	var block atomic.Bool
+	dp := newMountProbe(func(string) int64 {
+		if block.Load() {
+			<-release
+		}
+		return 100 * GiB
+	})
+	mp := newMountOfProbe(func(p string) string { return p })
+	f.c.diskFree, f.c.diskProbeTimedOut = dp.free, dp.timedOut
+	f.c.mountOf, f.c.mountOfTimedOut = mp.lookup, mp.timedOut
+
+	for i := range 6 {
+		mount := fmt.Sprintf("/mnt/d%d", i)
+		r := f.ask(0.5, m("mem", gib(1)/4, "label", fmt.Sprintf("l%d", i), "disk", m(mount, gib(1))))
+		assertEq(t, r["state"], any("granted"))
+	}
+
+	// Expire all 6 mounts and block probes.
+	block.Store(true)
+	dp.mu.Lock()
+	for i := range 6 {
+		dp.last[fmt.Sprintf("/mnt/d%d", i)].at = time.Now().Add(-MountStale)
+	}
+	dp.mu.Unlock()
+
+	statusDone := make(chan time.Duration, 1)
+	go func() {
+		start := time.Now()
+		_ = f.c.Handle(m("op", "status"))
+		statusDone <- time.Since(start)
+	}()
+	defer func() {
+		closeRelease()
+		<-statusDone
+	}()
+
+	// While status waits on the stale mounts outside c.mu, ping must not block.
+	time.Sleep(10 * time.Millisecond)
+	pingStart := time.Now()
+	pong := f.c.Handle(m("op", "ping"))
+	pingTook := time.Since(pingStart)
+	assertEq(t, pong["protocol"], any(ProtocolVersion))
+	if pingTook >= MountTimeout {
+		t.Fatalf("ping blocked on c.mu for %v while status probed mounts", pingTook)
+	}
+
+	statusTook := <-statusDone
+	// Re-push dummy duration so deferred wait doesn't block after statusDone is consumed.
+	statusDone <- statusTook
+	closeRelease()
+	// Parallel pre-warm bounds 6 mounts to ~1x MountTimeout, well under 3x (and never 6x).
+	if statusTook >= 3*MountTimeout {
+		t.Fatalf("status took %v for 6 stale mounts (expected parallel <= ~1x MountTimeout)", statusTook)
+	}
 }

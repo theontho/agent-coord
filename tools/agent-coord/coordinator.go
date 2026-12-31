@@ -610,6 +610,22 @@ func newCoordinator(stateFile string, o Options) *Coordinator {
 	return c
 }
 
+func canonicalizeDiskMap(m map[string]int64, sum bool) map[string]int64 {
+	if len(m) == 0 {
+		return m
+	}
+	out := make(map[string]int64, len(m))
+	for k, v := range m {
+		canon := normalizeWindowsMount(k)
+		if sum {
+			out[canon] += v
+		} else if cur, ok := out[canon]; !ok || v > cur {
+			out[canon] = v
+		}
+	}
+	return out
+}
+
 // normalize fills what an older or partial state file left out.
 func (c *Coordinator) normalize() {
 	s := c.State
@@ -643,6 +659,8 @@ func (c *Coordinator) normalize() {
 		}
 		if x.Disk == nil {
 			x.Disk = map[string]int64{}
+		} else if len(x.Disk) > 0 {
+			x.Disk = canonicalizeDiskMap(x.Disk, true)
 		}
 	}
 }
@@ -2394,9 +2412,9 @@ func (c *Coordinator) restorePeaks() {
 			c.oomKills[x.ID] = p.OOMKills
 		}
 		if p.DiskBase != nil {
-			c.diskBase[x.ID] = p.DiskBase
+			c.diskBase[x.ID] = canonicalizeDiskMap(p.DiskBase, false)
 			if p.Disk != nil {
-				c.diskGrowth[x.ID] = p.Disk
+				c.diskGrowth[x.ID] = canonicalizeDiskMap(p.Disk, false)
 			}
 		}
 		if p.EnergyWh != 0 || p.EnergyCPUJ != 0 || p.EnergyGPUJ != 0 || p.WattsSamples != 0 ||

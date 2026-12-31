@@ -280,7 +280,7 @@ func (p *planner) fits(req *Lease, empty bool) bool {
 			used = p.disk[mount]
 		}
 		avail := p.diskFree(mount)
-		if size > 0 && (p.diskUnreadable[mount] || size > avail-used-DiskMargin) {
+		if (size > 0 && p.diskUnreadable[mount]) || size > avail-used-DiskMargin {
 			return false
 		}
 	}
