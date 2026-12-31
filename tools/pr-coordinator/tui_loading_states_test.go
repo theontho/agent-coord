@@ -22,6 +22,8 @@ func TestPRCoordTuiColdFrame0AllTabs(t *testing.T) {
 		{tuiTabIssues, "issues"},
 		{tuiTabHosts, "hosts"},
 		{tuiTabEvents, "events"},
+		{tuiTabReports, "reports"},
+		{tuiTabGraph, "graph"},
 	}
 	forbidden := []string{
 		"No tracked PRs",
@@ -29,6 +31,9 @@ func TestPRCoordTuiColdFrame0AllTabs(t *testing.T) {
 		"No hosts configured",
 		"No events or asks",
 		"No issues match",
+		"No retained weekly",
+		"No dependency graph",
+		"Merge train is empty",
 		"0 issues",
 		"✓",
 	}
@@ -112,6 +117,7 @@ dashboard = true
 	mustWrite("questions.json", "{bad-questions")
 	mustWrite("events_journal.json", "{bad-journal")
 	mustWrite("lifecycle.json", "{bad-lifecycle")
+	mustWrite("efficiency/2026-W50.json", "{bad-efficiency")
 	mustWrite("locks/lane.holders", "{bad-locks")
 
 	snap := tuiLoadLocalSnapshot(proj, false, now)
@@ -119,12 +125,13 @@ dashboard = true
 		t.Fatal("expected loadedLocal=true after tuiLoadLocalSnapshot")
 	}
 	for name, val := range map[string]string{
-		"stateErr":     snap.stateErr,
-		"triageErr":    snap.triageErr,
-		"questionsErr": snap.questionsErr,
-		"journalErr":   snap.journalErr,
-		"lifecycleErr": snap.lifecycleErr,
-		"locksErr":     snap.locksErr,
+		"stateErr":      snap.stateErr,
+		"triageErr":     snap.triageErr,
+		"questionsErr":  snap.questionsErr,
+		"journalErr":    snap.journalErr,
+		"lifecycleErr":  snap.lifecycleErr,
+		"efficiencyErr": snap.efficiencyErr,
+		"locksErr":      snap.locksErr,
 	} {
 		if val == "" {
 			t.Errorf("expected %s to be populated for corrupt file, got empty string", name)
@@ -150,6 +157,8 @@ dashboard = true
 		{tuiTabPRs, []string{"No tracked PRs", "No PRs match"}},
 		{tuiTabHosts, []string{"No hosts configured"}},
 		{tuiTabEvents, []string{"No events or asks"}},
+		{tuiTabReports, []string{"No retained weekly", "No lifecycle snapshot"}},
+		{tuiTabGraph, []string{"No dependency graph", "Merge train is empty"}},
 	} {
 		m.tab = tc.tab
 		for _, sz := range [][2]int{{150, 42}, {150, 22}, {44, 24}} {
@@ -316,21 +325,22 @@ func TestPRCoordTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
 	for _, level := range []int{1, 2} {
 		m := newTuiModel(proj, false, []string{proj.Name}, tuiFlags{privacy: level})
 		m.snap = tuiSnapshot{
-			now:          now,
-			projectName:  proj.Name,
-			repo:         "acme-corp/secret-engine",
-			loadedLocal:  true,
-			loadErr:      "failed opening /Users/alice/.local/state/acme-corp/secret-engine on gpu-box-01",
-			stateErr:     "corrupt state.json at /Users/alice/state.json for alice-dev",
-			triageErr:    "corrupt triage.jsonl on gpu-box-01 for alice@corp-secret.io",
-			questionsErr: "questions.json unreadable at /Users/alice/questions.json",
-			trainErr:     "train error on gpu-box-01 for acme-corp/secret-engine",
-			journalErr:   "events_journal.json failed at /Users/alice/events.json",
-			lifecycleErr: "lifecycle.json failed for alice-dev",
-			graphErr:     "graph decode failed for acme-corp/secret-engine",
-			locksErr:     "lane.holders locked by alice@corp-secret.io on gpu-box-01",
-			issuesErr:    "gh api error for acme-corp/secret-engine as alice-dev (/Users/alice/.config/gh)",
-			issuesLoaded: true,
+			now:           now,
+			projectName:   proj.Name,
+			repo:          "acme-corp/secret-engine",
+			loadedLocal:   true,
+			loadErr:       "failed opening /Users/alice/.local/state/acme-corp/secret-engine on gpu-box-01",
+			stateErr:      "corrupt state.json at /Users/alice/state.json for alice-dev",
+			triageErr:     "corrupt triage.jsonl on gpu-box-01 for alice@corp-secret.io",
+			questionsErr:  "questions.json unreadable at /Users/alice/questions.json",
+			trainErr:      "train error on gpu-box-01 for acme-corp/secret-engine",
+			journalErr:    "events_journal.json failed at /Users/alice/events.json",
+			lifecycleErr:  "lifecycle.json failed for alice-dev",
+			efficiencyErr: "efficiency/2026-W50.json failed for acme-corp/secret-engine",
+			graphErr:      "graph decode failed for acme-corp/secret-engine",
+			locksErr:      "lane.holders locked by alice@corp-secret.io on gpu-box-01",
+			issuesErr:     "gh api error for acme-corp/secret-engine as alice-dev (/Users/alice/.config/gh)",
+			issuesLoaded:  true,
 			hosts: []tuiHostRow{
 				{Key: "gpu-box-01", Display: "GPU-Box-Alpha"},
 			},
@@ -343,7 +353,7 @@ func TestPRCoordTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
 		redSnap, _ := tuiRedactSnapshot(m.snap, level)
 		for _, field := range []string{
 			redSnap.loadErr, redSnap.stateErr, redSnap.triageErr, redSnap.questionsErr,
-			redSnap.trainErr, redSnap.journalErr, redSnap.lifecycleErr, redSnap.graphErr, redSnap.locksErr,
+			redSnap.trainErr, redSnap.journalErr, redSnap.lifecycleErr, redSnap.efficiencyErr, redSnap.graphErr, redSnap.locksErr,
 			redSnap.issuesErr,
 		} {
 			for _, sec := range secrets {
@@ -353,7 +363,7 @@ func TestPRCoordTuiLoadingAndErrorPrivacyRedaction(t *testing.T) {
 			}
 		}
 
-		for _, tab := range []tuiTab{tuiTabOverview, tuiTabPRs, tuiTabIssues, tuiTabHosts, tuiTabEvents} {
+		for _, tab := range []tuiTab{tuiTabOverview, tuiTabPRs, tuiTabIssues, tuiTabHosts, tuiTabEvents, tuiTabReports, tuiTabGraph} {
 			m.tab = tab
 			plain := stripANSI(m.renderFrame(150, 42, false))
 			for _, sec := range secrets {

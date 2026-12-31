@@ -776,6 +776,125 @@ func tuiRedactSnapshot(snap tuiSnapshot, level int) (tuiSnapshot, *tuiPrivacyRed
 	if snap.issuesErr != "" {
 		out.issuesErr = r.scrubText(snap.issuesErr)
 	}
+	if snap.efficiencyErr != "" {
+		out.efficiencyErr = r.scrubText(snap.efficiencyErr)
+	}
+	if len(snap.efficiencyReports) > 0 {
+		reps := make([]tuiEfficiencyReportItem, len(snap.efficiencyReports))
+		for i, item := range snap.efficiencyReports {
+			rep := item.Report
+			rep.Project = r.project(rep.Project)
+			rep.Repository = r.repo(rep.Repository)
+			if len(rep.CoverageNotes) > 0 {
+				notes := make([]string, len(rep.CoverageNotes))
+				for j, n := range rep.CoverageNotes {
+					notes[j] = r.redactFreeText(n)
+				}
+				rep.CoverageNotes = notes
+			}
+			if len(rep.PreviousCoverageNotes) > 0 {
+				notes := make([]string, len(rep.PreviousCoverageNotes))
+				for j, n := range rep.PreviousCoverageNotes {
+					notes[j] = r.redactFreeText(n)
+				}
+				rep.PreviousCoverageNotes = notes
+			}
+			item.Report = rep
+			reps[i] = item
+		}
+		out.efficiencyReports = reps
+	}
+	if snap.lifecycleFlow != nil {
+		fl := *snap.lifecycleFlow
+		if len(fl.Rows) > 0 {
+			rows := make([]lcFlowRow, len(fl.Rows))
+			for i, row := range fl.Rows {
+				row.Title = r.redactFreeText(row.Title)
+				row.URL = r.scrubText(row.URL)
+				rows[i] = row
+			}
+			fl.Rows = rows
+		}
+		out.lifecycleFlow = &fl
+	}
+	if snap.graph != nil {
+		g := *snap.graph
+		if len(g.Nodes) > 0 {
+			nodes := make([]GraphNode, len(g.Nodes))
+			for i, nd := range g.Nodes {
+				nd.Title = r.redactFreeText(nd.Title)
+				if nd.Queue != nil {
+					q := r.scrubText(*nd.Queue)
+					nd.Queue = &q
+				}
+				if nd.Merge != nil {
+					mg := r.scrubText(*nd.Merge)
+					nd.Merge = &mg
+				}
+				if len(nd.Labels) > 0 {
+					labs := make([]string, len(nd.Labels))
+					for j, lb := range nd.Labels {
+						labs[j] = r.label(lb, snap.machinePrefix)
+					}
+					nd.Labels = labs
+				}
+				nodes[i] = nd
+			}
+			g.Nodes = nodes
+		}
+		if len(g.Conflicts) > 0 {
+			confs := make([]GraphConflict, len(g.Conflicts))
+			for i, cf := range g.Conflicts {
+				if len(cf.Files) > 0 {
+					files := make([]string, len(cf.Files))
+					for j, f := range cf.Files {
+						if level >= 2 {
+							files[j] = r.alias("file", f)
+						} else {
+							files[j] = r.scrubText(f)
+						}
+					}
+					cf.Files = files
+				}
+				confs[i] = cf
+			}
+			g.Conflicts = confs
+		}
+		out.graph = &g
+	}
+	if len(snap.train) > 0 {
+		trList := make([]state.TrainEntry, len(snap.train))
+		for i, tr := range snap.train {
+			tr.Head = r.sha(tr.Head)
+			if tr.Worktree != "" {
+				tr.Worktree = "~/" + r.alias("path", tr.Worktree)
+			}
+			tr.Note = r.redactFreeText(tr.Note)
+			trList[i] = tr
+		}
+		out.train = trList
+	}
+	if len(snap.remoteProbes) > 0 {
+		rp := make(map[string]tuiRemoteAgentProbe, len(snap.remoteProbes))
+		for k, v := range snap.remoteProbes {
+			nk := r.host(k)
+			if v.Output != "" {
+				v.Output = r.redactFreeText(v.Output)
+			}
+			if v.Err != "" {
+				v.Err = r.scrubText(v.Err)
+			}
+			if len(v.Agents) > 0 {
+				ag := make(map[string]bool, len(v.Agents))
+				for ak, av := range v.Agents {
+					ag[r.agent(ak)] = av
+				}
+				v.Agents = ag
+			}
+			rp[nk] = v
+		}
+		out.remoteProbes = rp
+	}
 
 	// Clone and redact state.State.
 	if snap.state != nil {
