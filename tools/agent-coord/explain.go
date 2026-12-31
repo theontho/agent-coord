@@ -229,21 +229,33 @@ func (c *Coordinator) memoryRule(req *Lease) Rule {
 	_, usedMem := c.usage(c.borrowable(req))
 	claim := c.memClaim(req)
 	need := c.memNeed(req)
-	reserved := usedMem+claim <= mem
+	var claimCredit, needCredit int64
+	if req.WSL {
+		unleasedWSL := c.unleasedWSLMem()
+		claimCredit = min(claim, unleasedWSL)
+		needCredit = min(need, unleasedWSL)
+	}
+	effUsedMem := usedMem - claimCredit
+	effClaim := claim - claimCredit
+	effNeed := need - needCredit
+	reserved := effUsedMem+claim <= mem
 	detail := fmt.Sprintf("need %s", human(float64(claim)))
 	if need < claim {
 		detail = fmt.Sprintf("need %s (learned from the label; --mem %s)", human(float64(need)), human(float64(req.Mem)))
 	}
-	detail += fmt.Sprintf(": %s free by reservation", human(float64(max(mem-usedMem, 0))))
+	if claimCredit > 0 {
+		detail += fmt.Sprintf(" (%s already held by vmmemWSL)", human(float64(claimCredit)))
+	}
+	detail += fmt.Sprintf(": %s free by reservation", human(float64(max(mem-effUsedMem, 0))))
 	if c.available != nil {
 		live := c.liveMemory(req)
-		detail += ", " + live.detail(claim)
-		reserved = reserved && claim <= live.room()
+		detail += ", " + live.detail(effClaim)
+		reserved = reserved && effClaim <= live.room()
 	}
 	if !req.ExclusiveMemory {
-		if room, over, ok := c.memRoomFor(max(0, claim-need), nil); ok {
+		if room, over, ok := c.memRoomFor(max(0, effClaim-effNeed), nil); ok {
 			detail += fmt.Sprintf(", %s by measured use", human(float64(max(min(room, over), 0))))
-			reserved = reserved || need <= min(room, over)
+			reserved = reserved || effNeed <= min(room, over)
 		}
 	}
 	rule := Rule{Rule: "memory", OK: reserved, Detail: detail}

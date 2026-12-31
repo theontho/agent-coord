@@ -137,6 +137,10 @@ QUOTA
                 use, even during warmup. Defaults to 1 core and 512M.
                 Memory counts at least the requested size, or more if the
                 process tree uses more.
+  --wsl         On Windows, attribute WSL2 (vmmemWSL) CPU and memory to this
+                lease (auto-enabled for run -- wsl ...), credit the VM's
+                unleased footprint on admission, and use VM CPU for stall
+                detection.
   --cores, --mem
                 Optional: left out, they are chosen from what the label's
                 earlier runs used, else similar labels' (the same but for
@@ -460,7 +464,7 @@ type Args struct {
 	AutoCores, AutoMem bool // not given: the service picks them (autosize.go)
 
 	IO, Exclusive, Reserve, AllowArchive, Detach, SharedTmp, CoreDumps bool
-	ExclusiveMemory                                                    bool
+	ExclusiveMemory, WSL                                               bool
 	NotifyOnFail                                                       string
 	JSON, All, Force                                                   bool
 
@@ -645,6 +649,7 @@ func optionsFor(action string) ([]option, []string) {
 	case "run", "hold", "check":
 		opts = append(opts,
 			flagOpt("--io", func(a *Args) *bool { return &a.IO }),
+			flagOpt("--wsl", func(a *Args) *bool { return &a.WSL }),
 			option{name: "--cores", set: func(a *Args, v string) error {
 				low, high, err := parseCores(v)
 				if err == nil {
@@ -1393,7 +1398,7 @@ func leaseRequest(a *Args, pid int) map[string]any {
 	}
 	return map[string]any{"op": "acquire", "agent": a.Agent, "cwd": dir, "pid": pid,
 		"cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "label": a.Label, "io": a.IO,
-		"exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
+		"wsl": a.WSL, "exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"expect": nilOr(a.Expect), "disk": disk, "reserve": a.Reserve,
 		"priority": nilIfEmpty(a.Priority), "repo": repo, "project": nilIfEmpty(a.Project),
@@ -1496,7 +1501,7 @@ func checkRequest(a *Args) map[string]any {
 		agent = defaultAgent()
 	}
 	return map[string]any{"op": "check", "cores": a.cores(), "max_cores": nilOr(a.MaxCores), "mem": a.mem(), "io": a.IO,
-		"exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
+		"wsl": a.WSL, "exclusive": a.Exclusive, "exclusive_memory": a.ExclusiveMemory, "locks": orEmpty(a.Lock),
 		"exclusive_locks": orEmpty(a.ExclusiveLock), "headroom": a.Headroom,
 		"agent": agent, "label": a.Label, "expect": nilOr(a.Expect), "disk": disk,
 		"priority": nilIfEmpty(a.Priority), "peak": nilOr(a.Peak),

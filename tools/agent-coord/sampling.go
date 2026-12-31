@@ -494,7 +494,7 @@ func (c *Coordinator) hintIO(now float64) bool {
 		cpu, haveCPU := c.measuredCores[x.ID]
 		var mem int64
 		if x.Mem != 0 {
-			mem = c.footprintOf(x.PID)
+			mem = c.leaseFootprint(x)
 		}
 		type low struct{ resource, detail string }
 		lows := []low{}
@@ -676,6 +676,11 @@ func (c *Coordinator) samplePeaks(wall, mono float64, cpu map[string]float64,
 			use[first[pid].ID] = own[pid]
 		}
 	}
+	if wslShares := c.wslMemShares(leases); len(wslShares) > 0 {
+		for _, x := range leases {
+			use[x.ID] += wslShares[x.ID]
+		}
+	}
 	keepKeys(c.memUse, use)
 	keepKeys(c.memPeak, use)
 	keepKeys(c.memStep, use)
@@ -740,6 +745,8 @@ func (c *Coordinator) Tick() {
 	c.mu.Lock()
 	leases, targets := []pair{}, []pair{}
 	diskMounts := map[string]bool{}
+	targetSeen := map[string]bool{}
+	explicitWSL := map[string]bool{}
 	watchGPU := false
 	for _, x := range c.State.Leases {
 		for m := range x.Disk {
@@ -747,8 +754,12 @@ func (c *Coordinator) Tick() {
 		}
 		if x.PID > 0 && x.MissingSince == nil {
 			leases = append(leases, pair{x.ID, x.PID})
-			if x.IO || len(c.exclusiveResources(x)) > 0 || x.MinCores > 0 || (x.Cores >= 2 && !x.IOHint) {
+			if x.WSL {
+				explicitWSL[x.ID] = true
+			}
+			if x.IO || x.WSL || len(c.exclusiveResources(x)) > 0 || x.MinCores > 0 || (x.Cores >= 2 && !x.IOHint) {
 				targets = append(targets, pair{x.ID, x.PID})
+				targetSeen[x.ID] = true
 			}
 		}
 		if sampleExclusive && (x.Exclusive || contains(x.ExclusiveLocks, "gpu")) {
@@ -765,12 +776,22 @@ func (c *Coordinator) Tick() {
 	// every lease below, so this adds no host probes.
 	if len(targets) < len(leases) && slices.ContainsFunc(c.State.Queue, func(x *Lease) bool { return x.ExclusiveMemory }) {
 		targets = leases
+		for _, l := range leases {
+			targetSeen[l.id] = true
+		}
 	}
 	c.mu.Unlock()
 	if c.diskProbeTimedOut != nil && len(diskMounts) > 0 {
 		c.prewarmMounts(sortedKeys(diskMounts))
 	}
 	now := c.mono()
+	hasWSLVM := false
+	for _, vm := range sample.VMs {
+		if isWSLVM(vm) {
+			hasWSLVM = true
+			break
+		}
+	}
 	pids := map[int]bool{}
 	for _, l := range leases {
 		pids[l.pid] = true
@@ -784,6 +805,39 @@ func (c *Coordinator) Tick() {
 		secs, ok := c.cpuSeconds(pid)
 		byPID[pid] = cpu{secs, ok}
 	}
+	trees := map[int]map[int]bool{}
+	treeSlices := map[int][]int{}
+	if len(pids) > 1 || (hasWSLVM && len(pids) > 0) {
+		for pid := range pids {
+			set := map[int]bool{}
+			tree := c.treePIDs
+			if c.realTrees {
+				tree = c.walks.tree
+			}
+			list := tree(pid)
+			treeSlices[pid] = list
+			for _, p := range list {
+				set[p] = true
+			}
+			trees[pid] = set
+		}
+	}
+	wslDetectedNow := map[string]bool{}
+	wslLeaseSet := map[string]bool{}
+	for _, l := range leases {
+		if explicitWSL[l.id] {
+			wslLeaseSet[l.id] = true
+			continue
+		}
+		if hasWSLVM && c.treeHasWSL != nil && c.treeHasWSL(treeSlices[l.pid]) {
+			wslDetectedNow[l.id] = true
+			wslLeaseSet[l.id] = true
+			if !targetSeen[l.id] {
+				targets = append(targets, l)
+				targetSeen[l.id] = true
+			}
+		}
+	}
 	samples, every := map[string]float64{}, map[string]float64{}
 	for _, l := range targets {
 		if v := byPID[l.pid]; v.ok {
@@ -795,20 +849,51 @@ func (c *Coordinator) Tick() {
 			every[l.id] = v.secs
 		}
 	}
-	trees := map[int]map[int]bool{}
-	if len(pids) > 1 {
-		for pid := range pids {
-			set := map[int]bool{}
-			tree := c.treePIDs
-			if c.realTrees {
-				tree = c.walks.tree
+	// Attribute vmmemWSL CPU seconds across active WSL leases so stall detection
+	// and CPU telemetry reflect work inside the WSL2 VM rather than wsl.exe.
+	c.mu.Lock()
+	wslDelta := 0.0
+	dt := 0.0
+	if !math.IsInf(c.wslCPUAt, -1) && now > c.wslCPUAt {
+		dt = now - c.wslCPUAt
+	}
+	c.wslCPUAt = now
+	seenWSLPIDs := map[int]bool{}
+	for _, vm := range sample.VMs {
+		if !isWSLVM(vm) {
+			continue
+		}
+		seenWSLPIDs[vm.PID] = true
+		if vm.CPUSeconds > 0 {
+			if prev, ok := c.wslVMPrev[vm.PID]; ok {
+				if vm.CPUSeconds > prev {
+					wslDelta += vm.CPUSeconds - prev
+				}
+			} else if vm.Cores > 0 && dt > 0 {
+				wslDelta += vm.Cores * dt
 			}
-			for _, p := range tree(pid) {
-				set[p] = true
-			}
-			trees[pid] = set
+			c.wslVMPrev[vm.PID] = vm.CPUSeconds
+		} else if vm.Cores > 0 && dt > 0 {
+			wslDelta += vm.Cores * dt
 		}
 	}
+	for pid := range c.wslVMPrev {
+		if !seenWSLPIDs[pid] {
+			delete(c.wslVMPrev, pid)
+		}
+	}
+	keepKeys(c.wslLeaseCPU, wslLeaseSet)
+	if len(wslLeaseSet) > 0 {
+		share := wslDelta / float64(len(wslLeaseSet))
+		for id := range wslLeaseSet {
+			c.wslLeaseCPU[id] += share
+			every[id] += c.wslLeaseCPU[id]
+			if targetSeen[id] {
+				samples[id] += c.wslLeaseCPU[id]
+			}
+		}
+	}
+	c.mu.Unlock()
 	memory := map[int]leaseMemory{}
 	for pid := range pids {
 		memory[pid] = c.leaseMemory(pid)
@@ -848,11 +933,12 @@ func (c *Coordinator) Tick() {
 			c.trees[l.id] = tree
 		}
 	}
+	c.vms = sample.VMs
+	c.wslDetected = wslDetectedNow
 	c.sampleLeaseCPU(now, samples)
 	c.samplePeaks(c.now(), now, every, memory, trees)
 	c.sampleDisk()
 	c.saveLearned(false)
-	c.vms = sample.VMs
 	c.recordMemory(sample, stamp)
 	c.cpuPSI = sample.CPUPSI
 	c.pressure = sample.Pressure

@@ -35,6 +35,7 @@ type Lease struct {
 	ExclusiveLocks  []string `json:"exclusive_locks,omitempty"`
 	IO              bool     `json:"io,omitempty"`
 	Reserve         bool     `json:"reserve,omitempty"`
+	WSL             bool     `json:"wsl,omitempty"`              // Windows: attribute vmmemWSL CPU and memory to this lease
 	FromReservation string   `json:"from_reservation,omitempty"` // started in this --reserve lease's capacity
 	Peak            int64    `json:"peak,omitempty"`             // --peak: a measured peak; admission counts it (plus PeakSizingMargin), not Mem
 	Repo            string   `json:"repo,omitempty"`
@@ -267,10 +268,11 @@ func newState() *State {
 
 // VM is a measured guest (QEMU, or WSL2/Hyper-V workers on Windows).
 type VM struct {
-	PID   int     `json:"pid"`
-	Name  string  `json:"name"`
-	Cores float64 `json:"cores"`
-	Mem   int64   `json:"mem"`
+	PID        int     `json:"pid"`
+	Name       string  `json:"name"`
+	Cores      float64 `json:"cores"`
+	Mem        int64   `json:"mem"`
+	CPUSeconds float64 `json:"cpu_seconds,omitempty"`
 }
 
 // Sample is one host measurement (see measure).

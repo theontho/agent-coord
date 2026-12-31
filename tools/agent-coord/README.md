@@ -2088,8 +2088,13 @@ platform layer differs:
 - **Measurement**: Win32 APIs instead of `/proc` (system times, memory status,
   process memory counters, a process snapshot for descendants). A process's
   footprint is the larger of its working set and private commit. QEMU guests
-  and readable WSL2/Hyper-V `vmmem` processes count as VMs. `status` shows no
-  load average (Windows has none).
+  and WSL2/Hyper-V `vmmem` processes count as VMs (queried via
+  `NtQuerySystemInformation` so `vmmemWSL` is measured even without
+  elevation). When a lease runs `wsl`/`wsl.exe` (or passes `--wsl`), `vmmemWSL`
+  CPU and memory are attributed to the WSL lease(s) instead of sitting outside
+  leases, stall detection tracks VM CPU, and admission credits the VM's
+  existing footprint. Add `--lock wsl` as well when WSL runs should serialize.
+  `status` shows no load average (Windows has none).
 - **`run`**: the command starts suspended in a job object with a job memory
   limit of SIZE, idle priority (the counterpart of nice 19) and CPU rate
   control; the job dies with `agent-coord run`. Past the memory limit,

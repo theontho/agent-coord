@@ -271,6 +271,7 @@ func cgroupStats(group string) map[string]int64            { return nil }
 func newCommandGuard() CommandGuard                        { return nil }
 func measureVMs(sample float64) []VM                       { return nil } // host-wide samples already count unleased VM load
 func measureVMsCtx(_ context.Context, sample float64) []VM { return measureVMs(sample) }
+func treeHasWSL(pids []int) bool                           { return false }
 func diskFreeStatfs(st *unix.Statfs_t) int64               { return int64(st.Bavail) * int64(st.Bsize) }
 func diskFree(mount string) int64 {
 	var st unix.Statfs_t

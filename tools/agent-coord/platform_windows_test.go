@@ -143,3 +143,39 @@ func TestWindowsLiveMemoryAndTopology(t *testing.T) {
 	}
 	_ = measureVMs(0)
 }
+
+func TestWindowsQuerySystemProcesses(t *testing.T) {
+	procs, err := querySystemProcesses()
+	if err != nil {
+		t.Fatalf("querySystemProcesses: %v", err)
+	}
+	if len(procs) == 0 {
+		t.Fatal("querySystemProcesses returned empty list")
+	}
+	self := os.Getpid()
+	var found bool
+	for _, p := range procs {
+		if p.pid == self {
+			found = true
+			if p.exe == "" || p.mem <= 0 {
+				t.Fatalf("self process entry incomplete: %+v", p)
+			}
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("self PID %d not found among %d processes", self, len(procs))
+	}
+	if vms := measureVMs(0.1); vms == nil {
+		t.Fatal("measureVMs(0.1) returned nil")
+	}
+}
+
+func TestWindowsTreeHasWSL(t *testing.T) {
+	if treeHasWSL(nil) {
+		t.Fatal("treeHasWSL(nil) = true, want false")
+	}
+	if treeHasWSL([]int{os.Getpid()}) {
+		t.Fatal("treeHasWSL(self) = true, want false")
+	}
+}

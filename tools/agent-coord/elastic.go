@@ -306,6 +306,7 @@ type whySnap struct {
 	hasGuaranteedLease bool
 	maxHeadroom        float64
 	warmingGrowth      int64
+	unleasedWSLMem     int64
 
 	usageDone   bool
 	usedCores   float64
@@ -320,7 +321,7 @@ type whySnap struct {
 func (c *Coordinator) newWhySnap() *whySnap {
 	now := c.now()
 	cores, mem := c.capacity()
-	ws := &whySnap{now: now, cores: cores, mem: mem}
+	ws := &whySnap{now: now, cores: cores, mem: mem, unleasedWSLMem: c.unleasedWSLMem()}
 	avail := c.available != nil
 	for _, x := range c.State.Leases {
 		if ws.exclusiveHolder == nil && x.Exclusive {
@@ -339,7 +340,7 @@ func (c *Coordinator) newWhySnap() *whySnap {
 			ws.maxHeadroom = x.Headroom
 		}
 		if avail && isWarming(x, now) {
-			ws.warmingGrowth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+			ws.warmingGrowth += max(0, c.memClaim(x)-c.leaseFootprint(x))
 		}
 	}
 	return ws
@@ -449,12 +450,20 @@ func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 	kind := ""
 	claim := c.memClaim(req)
 	need := c.memNeed(req)
-	if usedMem+claim > mem {
+	var claimCredit, needCredit int64
+	if req.WSL {
+		claimCredit = min(claim, ws.unleasedWSLMem)
+		needCredit = min(need, ws.unleasedWSLMem)
+	}
+	effUsedMem := usedMem - claimCredit
+	effClaim := claim - claimCredit
+	effNeed := need - needCredit
+	if effUsedMem+claim > mem {
 		kind = "mem"
 	} else if c.available != nil {
 		live := c.hostMemory(req)
 		live.growth = ws.warmingGrowth
-		if claim > live.room() {
+		if effClaim > live.room() {
 			kind = "available"
 		}
 	}
@@ -462,7 +471,7 @@ func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 		return kind
 	}
 	if kind != "" {
-		extraDiscount := max(0, claim-need)
+		extraDiscount := max(0, effClaim-effNeed)
 		var roomOK bool
 		var roomMin int64
 		if extraDiscount == 0 {
@@ -477,7 +486,7 @@ func (c *Coordinator) whyKindOnlySnap(req *Lease, ws *whySnap) string {
 			room, over, ok := c.memRoomFor(extraDiscount, nil)
 			roomOK, roomMin = ok, min(room, over)
 		}
-		if !roomOK || need > roomMin {
+		if !roomOK || effNeed > roomMin {
 			return kind
 		}
 	}

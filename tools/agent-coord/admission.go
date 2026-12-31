@@ -7,6 +7,109 @@ import (
 
 // -- admission
 
+func isWSLVM(vm VM) bool { return vm.Name == "wsl" }
+
+func (c *Coordinator) isWSLLease(x *Lease) bool {
+	return x.WSL || c.wslDetected[x.ID]
+}
+
+func (c *Coordinator) wslLeases() []*Lease {
+	var out []*Lease
+	for _, x := range c.State.Leases {
+		if c.isWSLLease(x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func (c *Coordinator) wslVMMemTotal() int64 {
+	if len(c.vms) == 0 {
+		return 0
+	}
+	held := make(map[int]bool, len(c.State.Leases))
+	for _, x := range c.State.Leases {
+		held[x.PID] = true
+	}
+	var sum int64
+	for _, vm := range c.vms {
+		if !held[vm.PID] && isWSLVM(vm) {
+			sum += vm.Mem
+		}
+	}
+	return sum
+}
+
+func (c *Coordinator) otherVMMem() int64 {
+	if len(c.vms) == 0 {
+		return 0
+	}
+	held := make(map[int]bool, len(c.State.Leases))
+	for _, x := range c.State.Leases {
+		held[x.PID] = true
+	}
+	var sum int64
+	for _, vm := range c.vms {
+		if !held[vm.PID] && !isWSLVM(vm) {
+			sum += vm.Mem
+		}
+	}
+	return sum
+}
+
+func (c *Coordinator) wslMemShares(leases []*Lease) map[string]int64 {
+	total := c.wslVMMemTotal()
+	if total <= 0 {
+		return nil
+	}
+	var wsl []*Lease
+	var weightSum int64
+	for _, x := range leases {
+		if c.isWSLLease(x) {
+			wsl = append(wsl, x)
+			weightSum += max(x.Mem, 1)
+		}
+	}
+	if len(wsl) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(wsl))
+	rem := total
+	for i, x := range wsl {
+		if i == len(wsl)-1 {
+			out[x.ID] = rem
+		} else {
+			share := int64(math.Round(float64(total) * float64(max(x.Mem, 1)) / float64(weightSum)))
+			share = min(rem, max(int64(0), share))
+			out[x.ID] = share
+			rem -= share
+		}
+	}
+	return out
+}
+
+func (c *Coordinator) leaseFootprint(x *Lease) int64 {
+	fp := c.footprintOf(x.PID)
+	if c.isWSLLease(x) {
+		if shares := c.wslMemShares(c.State.Leases); len(shares) > 0 {
+			fp += shares[x.ID]
+		}
+	}
+	return fp
+}
+
+func (c *Coordinator) unleasedWSLMem() int64 {
+	total := c.wslVMMemTotal()
+	if total <= 0 {
+		return 0
+	}
+	var leased int64
+	for _, x := range c.wslLeases() {
+		leased += c.memClaim(x)
+	}
+	return max(0, total-leased)
+}
+
 // vmsUnleased are measured VMs not already counted by a lease (a hold on the VM).
 func (c *Coordinator) vmsUnleased() []VM {
 	if len(c.vms) == 0 {
@@ -16,9 +119,10 @@ func (c *Coordinator) vmsUnleased() []VM {
 	for _, x := range c.State.Leases {
 		held[x.PID] = true
 	}
+	hasWSL := len(c.wslLeases()) > 0
 	out := []VM{}
 	for _, vm := range c.vms {
-		if !held[vm.PID] {
+		if !held[vm.PID] && !(hasWSL && isWSLVM(vm)) {
 			out = append(out, vm)
 		}
 	}
@@ -37,6 +141,9 @@ func (c *Coordinator) vmMem() int64 {
 	var sum int64
 	for _, vm := range c.vmsUnleased() {
 		sum += vm.Mem
+	}
+	if len(c.wslLeases()) > 0 {
+		sum += c.unleasedWSLMem()
 	}
 	return sum
 }
@@ -224,14 +331,16 @@ func (c *Coordinator) fitsAt(x *Lease, mem int64) bool {
 // multiple leases.
 func (c *Coordinator) measuredMemOf(leases []*Lease) map[string]int64 {
 	remaining, out := map[int]int64{}, map[string]int64{}
+	wslShares := c.wslMemShares(c.State.Leases)
 	for _, x := range leases {
 		budget, ok := remaining[x.PID]
 		if !ok {
 			budget = c.footprintOf(x.PID)
 			remaining[x.PID] = budget
 		}
-		out[x.ID] = min(c.memClaim(x), budget)
-		remaining[x.PID] -= out[x.ID]
+		take := min(c.memClaim(x), budget)
+		remaining[x.PID] -= take
+		out[x.ID] = min(c.memClaim(x), take+wslShares[x.ID])
 	}
 	return out
 }
@@ -978,11 +1087,25 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 	kind, reason := "", ""
 	claim := c.memClaim(req)
 	need := c.memNeed(req)
-	if usedMem+claim > mem {
+	var claimCredit, needCredit int64
+	if req.WSL {
+		var unleasedWSL int64
+		if s != nil {
+			unleasedWSL = s.unleasedWSLMem
+		} else {
+			unleasedWSL = c.unleasedWSLMem()
+		}
+		claimCredit = min(claim, unleasedWSL)
+		needCredit = min(need, unleasedWSL)
+	}
+	effUsedMem := usedMem - claimCredit
+	effClaim := claim - claimCredit
+	effNeed := need - needCredit
+	if effUsedMem+claim > mem {
 		kind = "mem"
 		if prevKind != kind {
 			reason = fmt.Sprintf("%s of %s free; need %d MiB more reservation space",
-				human(float64(max(mem-usedMem, 0))), human(float64(mem)), (usedMem+claim-mem+MiB-1)/MiB)
+				human(float64(max(mem-effUsedMem, 0))), human(float64(mem)), (effUsedMem+claim-mem+MiB-1)/MiB)
 		}
 	} else if c.available != nil {
 		var live liveMemory
@@ -992,10 +1115,10 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		} else {
 			live = c.liveMemory(req)
 		}
-		if claim > live.room() {
+		if effClaim > live.room() {
 			kind = "available"
 			if prevKind != kind {
-				reason = live.detail(claim)
+				reason = live.detail(effClaim)
 			}
 		}
 	}
@@ -1003,7 +1126,7 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		return kind, reason
 	}
 	if kind != "" {
-		extraDiscount := max(0, claim-need)
+		extraDiscount := max(0, effClaim-effNeed)
 		var room, over int64
 		var ok bool
 		if s != nil {
@@ -1011,7 +1134,7 @@ func (c *Coordinator) whyKindCached(req *Lease, prevKind string, cache *admitCac
 		} else {
 			room, over, ok = c.memRoomFor(extraDiscount, nil)
 		}
-		if !(ok && need <= min(room, over)) {
+		if !(ok && effNeed <= min(room, over)) {
 			if prevKind != kind && ok {
 				reason = fmt.Sprintf("%s by reservation; %s by measured use (after growth allowances and a safety margin)",
 					reason, human(float64(max(min(room, over), 0))))
@@ -1082,7 +1205,7 @@ func (c *Coordinator) liveMemory(req *Lease) liveMemory {
 	// Include any part of a warming lease not yet in the host sample,
 	// including grants made earlier in this admission pass.
 	for _, x := range c.warming() {
-		m.growth += max(0, c.memClaim(x)-c.footprintOf(x.PID))
+		m.growth += max(0, c.memClaim(x)-c.leaseFootprint(x))
 	}
 	return m
 }
@@ -1105,6 +1228,9 @@ func (c *Coordinator) stuck(req *Lease) bool {
 	need := c.memNeed(req)
 	if !c.measuredMem {
 		need = c.memClaim(req)
+	}
+	if req.WSL {
+		need -= min(need, c.unleasedWSLMem())
 	}
 	reserve := c.baseReserve()
 	if need <= *c.available-reserve {
