@@ -385,6 +385,7 @@ type Coordinator struct {
 	pen         penaltyState
 	unitWG      sync.WaitGroup
 	signalWG    sync.WaitGroup
+	prevWG      sync.WaitGroup
 	signalSeq   map[string]uint64
 	signalQueue map[string]*signalLeaseQueue
 
@@ -2336,12 +2337,16 @@ func (c *Coordinator) Flush() {
 		c.save()
 		c.mu.Unlock()
 		c.rotWG.Wait()
+		c.unitWG.Wait()
+		c.prevWG.Wait()
 		return
 	}
 	c.dirty = true
 	c.mu.Unlock()
 	c.flushState()
 	c.rotWG.Wait()
+	c.unitWG.Wait()
+	c.prevWG.Wait()
 }
 
 // encodeState is the core of the state (leases, queue, inbox positions,

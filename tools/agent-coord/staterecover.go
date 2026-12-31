@@ -148,7 +148,11 @@ func (c *Coordinator) refreshPrev(data []byte) {
 		return
 	}
 	if c.resizeAsync {
-		go c.writePrev(data)
+		c.prevWG.Add(1)
+		go func() {
+			defer c.prevWG.Done()
+			c.writePrev(data)
+		}()
 	} else {
 		c.writePrev(data)
 	}
